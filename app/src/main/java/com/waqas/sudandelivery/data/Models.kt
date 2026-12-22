@@ -141,7 +141,15 @@ data class Order(
     var courierLat: Double = 0.0,
     var courierLng: Double = 0.0,
     var courierUpdatedAt: Long = 0L,
-    var courierArrivedAt: Long = 0L
+    var courierArrivedAt: Long = 0L,
+    // صورتا إثبات الاستلام والتسليم كما يصوّرهما المندوب بالكاميرا:
+    // JPEG مصغّرة مضغوطة بنص Base64 وطابع وقتها millis، فارغة
+    // وصفر قبل بلوغ المرحلة. كل صورة محدودة بنحو 300KB Base64
+    // حتى يبقى المستند دون حد 1MB (انظر ProofPhotoLogic).
+    var pickupPhoto: String = "",
+    var pickupPhotoAt: Long = 0L,
+    var deliveryPhoto: String = "",
+    var deliveryPhotoAt: Long = 0L
 ) {
     /** طلب من مقدم خدمة حقيقي على الخادم، لا من البيانات التجريبية. */
     val isRealProviderOrder: Boolean get() = providerId.isNotBlank()
@@ -154,6 +162,8 @@ data class Order(
         get() = courierId.isNotBlank() || courierName.isNotBlank()
     val hasCourierLocation: Boolean
         get() = GeoPoint(courierLat, courierLng).isValid
+    val hasPickupPhoto: Boolean get() = pickupPhoto.isNotBlank()
+    val hasDeliveryPhoto: Boolean get() = deliveryPhoto.isNotBlank()
 
     /**
      * الحالة الفعلية المعروضة. طلبات الخادم والمقدمين الحقيقيين

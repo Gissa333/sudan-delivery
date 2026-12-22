@@ -8,12 +8,18 @@
 ## الشاشات
 
 - **الجاهزة**: الطلبات الجاهزة للاستلام عند مقدمي الخدمة ولم يقبلها مندوب بعد (`status=ready` و`courierId` فارغ معًا)، ببيانات المقدم وعنوانه والعميل وعنوانه ورسوم التوصيل والإجمالي والمسافة التقريبية من موقعي للمقدم ومن المقدم للعميل. زر القبول يسند الطلب إليّ وحده بكتابة بياناتي وموقعي فقط، والحالة باقية `ready` كما تفرض قواعد الأمان فلا يقبله مندوبان.
-- **توصيلي**: توصيلاتي النشطة المسندة إليّ بحالات `ready` و`picked_up` و`on_the_way`، بمراحلها: وصلت للمقدم، استلمت الطلب، في الطريق للعميل، تم التسليم، وكل مرحلة تكتب حقولها وطابعها وموقعي فقط.
+- **توصيلي**: توصيلاتي النشطة المسندة إليّ بحالات `ready` و`picked_up` و`on_the_way`، بمراحلها: وصلت للمقدم، استلمت الطلب، في الطريق للعميل، تم التسليم، وكل مرحلة تكتب حقولها وطابعها وموقعي فقط. مرحلتا الاستلام والتسليم بزرَّي تصوير واضحين ولا تتمّان إلا بصورة إثبات (انظر «صور إثبات الاستلام والتسليم» أدناه).
 - شاشتا **الجاهزة** و**توصيلي** تتحدثان تلقائيًا كل 15 ثانية ما دامت الواجهة ظاهرة (تبدأ النبضة عند فتح الشاشة وتتوقف عند مغادرتها)، دون تحميلين متزامنين، ولا تُعاد رسم الشاشة إلا عند تغير البيانات فعليًا؛ تحديثات موقعي الحي وحدها لا تعيد الرسم. مشاركة الموقع الحي مستقلة عن هذه النبضة ولا تتضاعف بسببها.
-- **تفاصيل الطلب**: المقدم والعميل وهاتفاهما وعنواناهما وملاحظات العميل والأصناف والمبالغ، وخريطة مرسومة داخل التطبيق بالمقدم وموقعي والعميل وخط المسار، وخط مراحل الطلب بأوقاته، وزرا اتجاهات للمقدم وللعميل يفتحان تطبيق خرائط خارجيًا (`geo:`) إن وجد، وتحديث تلقائي كل 15 ثانية أثناء فتح الشاشة.
+- **تفاصيل الطلب**: المقدم والعميل وهاتفاهما وعنواناهما وملاحظات العميل والأصناف والمبالغ، وخريطة مرسومة داخل التطبيق بالمقدم وموقعي والعميل وخط المسار، وخط مراحل الطلب بأوقاته، وصورتا إثبات الاستلام والتسليم بأوقاتهما إن وُجدتا، وزرا اتجاهات للمقدم وللعميل يفتحان تطبيق خرائط خارجيًا (`geo:`) إن وجد، وتحديث تلقائي كل 15 ثانية أثناء فتح الشاشة.
 - **سجلي**: توصيلاتي المسلمة ومجموع رسوم توصيلها.
 - **ملفي**: اسم المندوب وهاتفه ونوع مركبته (موتر، عجلة، عربية، ركشة، أخرى) وإتاحته لقبول الطلبات وموقعه الحالي (التقاط موقع الجهاز بإذن الموقع وقت الاستعمال أو إحداثيات يدوية) مع معاينة خريطة، يُحفظ في `couriers/{uid}`.
 - **حسابي**: إنشاء حساب مندوب أو تسجيل الدخول بالبريد على الخادم المدمج نفسه، وبياناتي الشخصية، وحول التطبيق وحقوق الملكية.
+
+## صور إثبات الاستلام والتسليم
+
+مرحلة «استلمت الطلب» لا تتم إلا بعد تصوير الطلب بالكاميرا عند المقدم، ومرحلة «تم التسليم» لا تتم إلا بعد تصويره عند العميل. زر كل مرحلة يسمّي التصوير صراحة («تصوير الطلب وإثبات الاستلام» / «تصوير الطلب وإثبات التسليم») في بطاقة الطلب وفي تفاصيله معًا. يفتح الزر تطبيق الكاميرا (`MediaStore.ACTION_IMAGE_CAPTURE` مع `EXTRA_OUTPUT` إلى ملف مؤقت في ذاكرة التطبيق عبر مزوّد محتوى داخلي غير مفتوح للخارج، دون إذن كاميرا أو تخزين)، ثم يعاين المندوب الصورة ويؤكد المرحلة بها أو يعيد التصوير؛ وإلغاء التصوير أو المعاينة يبقي المرحلة كما هي دون أي كتابة على الخادم. إن غاب تطبيق الكاميرا ظهرت رسالة واضحة وبقيت المرحلة.
+
+تُصغّر الصورة لأقصى 1024 بكسل في أطول بعد وتُضغط JPEG بجودة 60، ويُتحقق من حجم نص Base64: إن تجاوز نحو 300KB انخفضت الجودة ثم الأبعاد تلقائيًا (حتى 384 بكسل وجودة 30) حتى يقع تحت الحد، فتبقى الصورتان معًا نحو 600KB كحد أقصى وبعيدتين عن حد حجم مستند Firestore البالغ 1MB. تُرفع الصورة Base64 في مستند الطلب نفسه مع تحديث المرحلة في كتابة واحدة: `pickupPhoto`/`pickupPhotoAt` عند الاستلام و`deliveryPhoto`/`deliveryPhotoAt` عند التسليم، وطابع الصورة هو طابع مرحلتها نفسه. محليًا يُحفظ طابعا الصورتين فقط دون نص Base64 الكبير، والصورتان تُجلبان من الخادم وتظهران في تفاصيل الطلب.
 
 ## المشاركة الحية للموقع
 
@@ -33,22 +39,24 @@
 - `providers/{providerUid}`: ownerId, name, type, description, district, address, phone, deliveryFee, minOrder, open, lat, lng, createdAt, updatedAt
 - `products/{autoId}`: providerId, providerName, providerType, category, name, description, price, available, createdAt, updatedAt
 - `couriers/{uid}`: ownerId, name, phone, vehicle, available, lat, lng, createdAt, updatedAt
-- `orders`: ownerId, customerName, customerPhone, customerDistrict, customerAddress, customerLat, customerLng, providerId, providerName, providerType, providerDistrict, providerAddress, providerPhone, providerLat, providerLng, itemsText, subtotal, deliveryFee, total, status, createdAt, updatedAt, acceptedAt, preparingAt, readyAt, pickedUpAt, onTheWayAt, deliveredAt, cancelledAt, cancelReason, courierId, courierName, courierPhone, courierLat, courierLng, courierUpdatedAt, courierArrivedAt
+- `orders`: ownerId, customerName, customerPhone, customerDistrict, customerAddress, customerLat, customerLng, providerId, providerName, providerType, providerDistrict, providerAddress, providerPhone, providerLat, providerLng, itemsText, subtotal, deliveryFee, total, status, createdAt, updatedAt, acceptedAt, preparingAt, readyAt, pickedUpAt, onTheWayAt, deliveredAt, cancelledAt, cancelReason, courierId, courierName, courierPhone, courierLat, courierLng, courierUpdatedAt, courierArrivedAt, pickupPhoto, pickupPhotoAt, deliveryPhoto, deliveryPhotoAt (صورتا إثبات الاستلام والتسليم JPEG مصغّرة Base64 وطابعاهما)
 - حالات الطلب الموحدة: `pending`, `accepted`, `preparing`, `ready`, `picked_up`, `on_the_way`, `delivered`, `cancelled`
 
-قواعد الأمان الكاملة في `firestore.rules`: المندوب يقرأ الجاهزة غير المسندة وطلباته المسندة، ويقبل بكتابة بياناته وموقعه فقط، ويحدّث مراحل التوصيل وموقعه الحي فقط دون تغيير الأصناف أو الأسعار أو صاحب الطلب أو مقدمه.
+قواعد الأمان الكاملة في `firestore.rules`: المندوب يقرأ الجاهزة غير المسندة وطلباته المسندة، ويقبل بكتابة بياناته وموقعه فقط، ويحدّث مراحل التوصيل وموقعه الحي وصورتي إثبات الاستلام والتسليم وطابعيهما فقط دون تغيير الأصناف أو الأسعار أو صاحب الطلب أو مقدمه. حقول الصور الأربعة مسموحة أيضًا ضمن حقول إنشاء الطلب حتى يبقى النموذج موحدًا بين التطبيقات الثلاثة.
 
 ## البناء على GitHub
 
 المشروع Kotlin أصلي، minSdk 24، target/compile 34، AGP 8.5.2، Kotlin 2.0.20، بلا مكتبات تشغيل خارجية، وواجهة عربية RTL برمجية بأيقونات مرسومة تتوهج عند الضغط.
 
-ملف `.github/workflows/build-apk.yml` يبني على GitHub Actions بـJDK 17 وGradle 8.7: يشغّل `gradle testDebugUnitTest` ثم `gradle assembleDebug` وينشر `sudan-delivery.apk` في Release v1.0.1 وفي مرفقات التشغيل. تنبيه: ملف workflow يُنشأ عبر واجهة GitHub على الويب لأن موصل GitHub لا يملك صلاحية دفع ملفات workflow. ملف APK الناتج نسخة تصحيح للتثبيت المباشر والاختبار، لا نسخة متجر.
+ملف `.github/workflows/build-apk.yml` يبني على GitHub Actions بـJDK 17 وGradle 8.7: يشغّل `gradle testDebugUnitTest` ثم `gradle assembleDebug` وينشر `sudan-delivery.apk` في Release v1.0.2 وفي مرفقات التشغيل. تنبيه: ملف workflow يُنشأ عبر واجهة GitHub على الويب لأن موصل GitHub لا يملك صلاحية دفع ملفات workflow. ملف APK الناتج نسخة تصحيح للتثبيت المباشر والاختبار، لا نسخة متجر.
 
 ## بنية المشروع
 
-- `MainActivity.kt` — شاشات المندوب الخمس وتفاصيل الطلب والمشاركة الحية للموقع
+- `MainActivity.kt` — شاشات المندوب الخمس وتفاصيل الطلب والمشاركة الحية للموقع وتصوير إثبات الاستلام والتسليم ومعاينته
+- `ProofPhotoProvider.kt` — مزوّد محتوى داخلي لملف صورة الإثبات المؤقت الذي يكتب فيه تطبيق الكاميرا
 - `data/Courier.kt` — مستند المندوب ومنطق انتقالات مراحله النقي
+- `data/ProofPhoto.kt` — منطق صور الإثبات النقي: المراحل المشترطة وحقولها وحدود التصغير والضغط وحجم Base64 الآمن
 - `data/Models.kt` و`data/Provider.kt` و`data/Member.kt` و`data/Geo.kt` — النموذج الموحد والخرائط والمسافات كما في تطبيق العميل
 - `net/FirebaseClient.kt` و`net/FirestoreJson.kt` و`net/FirebaseConfig.kt` — عميل الخادم المدمج وترميز المستندات
 - `ui/Design.kt` و`ui/IconDrawable.kt` و`ui/DrawnMapView.kt` — التصميم والأيقونات المرسومة والخريطة المرسومة
-- اختبارات وحدة: النموذج الموحد، ترميز المستندات، العضو، والمندوب (الترميز والقبول والانتقالات والمسافة واستعلام الجاهزة)
+- اختبارات وحدة: النموذج الموحد، ترميز المستندات، العضو، والمندوب (الترميز والقبول والانتقالات والمسافة واستعلام الجاهزة)، وصور الإثبات (المراحل المشترطة والتصغير وحدود الحجم ورفض المرحلة بلا صورة)

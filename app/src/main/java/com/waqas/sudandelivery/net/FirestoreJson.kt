@@ -9,6 +9,7 @@ import com.waqas.sudandelivery.data.Order
 import com.waqas.sudandelivery.data.OrderLine
 import com.waqas.sudandelivery.data.OrderLogic
 import com.waqas.sudandelivery.data.OrderStatus
+import com.waqas.sudandelivery.data.ProofPhotoLogic
 import com.waqas.sudandelivery.data.Provider
 import com.waqas.sudandelivery.data.ProviderProduct
 import com.waqas.sudandelivery.data.ProviderType
@@ -156,6 +157,10 @@ object FirestoreJson {
         "courierLng" to order.courierLng,
         "courierUpdatedAt" to order.courierUpdatedAt,
         "courierArrivedAt" to order.courierArrivedAt,
+        "pickupPhoto" to order.pickupPhoto,
+        "pickupPhotoAt" to order.pickupPhotoAt,
+        "deliveryPhoto" to order.deliveryPhoto,
+        "deliveryPhotoAt" to order.deliveryPhotoAt,
         // توافق مع طلبات v1.1.0 والتجريبية
         "localId" to order.id,
         "type" to order.type.name,
@@ -237,7 +242,11 @@ object FirestoreJson {
             courierLat = fields.double("courierLat"),
             courierLng = fields.double("courierLng"),
             courierUpdatedAt = fields.long("courierUpdatedAt"),
-            courierArrivedAt = fields.long("courierArrivedAt")
+            courierArrivedAt = fields.long("courierArrivedAt"),
+            pickupPhoto = fields.str("pickupPhoto"),
+            pickupPhotoAt = fields.long("pickupPhotoAt"),
+            deliveryPhoto = fields.str("deliveryPhoto"),
+            deliveryPhotoAt = fields.long("deliveryPhotoAt")
         )
     }
 
@@ -341,13 +350,27 @@ object FirestoreJson {
      * الحقول الوحيدة التي يكتبها المندوب المسند إليه عند مرحلة
      * توصيل أو تحديث موقع حي: الحالة وطابع مرحلتها وموقعه
      * وطوابعه فقط، كما تسمح قواعد الأمان حرفيًا.
+     *
+     * مرحلتا الاستلام والتسليم تشترطان صورة إثبات: تُكتب
+     * الصورة (Base64) وطابعها في التحديث نفسه مع الحالة،
+     * وغيابها أو تجاوزها حد الحجم الآمن يوقف بناء الرقعة
+     * أصلًا فلا تتم المرحلة بلا صورة.
      */
     fun courierStagePatch(
         action: CourierAction?,
         currentStatus: OrderStatus,
         location: GeoPoint?,
-        now: Long
+        now: Long,
+        proofPhotoBase64: String? = null
     ): Map<String, Any?> {
+        if (ProofPhotoLogic.requiresProofPhoto(action)) {
+            require(!proofPhotoBase64.isNullOrBlank()) {
+                "مرحلة ${action?.label} لا تتم إلا بصورة إثبات للطلب."
+            }
+            require(ProofPhotoLogic.fitsDocument(proofPhotoBase64.length)) {
+                "صورة الإثبات أكبر من الحد الآمن لحجم المستند."
+            }
+        }
         val patch = linkedMapOf<String, Any?>(
             "status" to when (action) {
                 CourierAction.PICKED_UP -> OrderStatus.PICKED_UP.serverValue
@@ -359,9 +382,17 @@ object FirestoreJson {
         )
         when (action) {
             CourierAction.ARRIVED -> patch["courierArrivedAt"] = now
-            CourierAction.PICKED_UP -> patch["pickedUpAt"] = now
+            CourierAction.PICKED_UP -> {
+                patch["pickedUpAt"] = now
+                patch[ProofPhotoLogic.photoField(action)] = proofPhotoBase64
+                patch[ProofPhotoLogic.photoAtField(action)] = now
+            }
             CourierAction.ON_THE_WAY -> patch["onTheWayAt"] = now
-            CourierAction.DELIVERED -> patch["deliveredAt"] = now
+            CourierAction.DELIVERED -> {
+                patch["deliveredAt"] = now
+                patch[ProofPhotoLogic.photoField(action)] = proofPhotoBase64
+                patch[ProofPhotoLogic.photoAtField(action)] = now
+            }
             null -> Unit
         }
         if (location != null && location.isValid) {

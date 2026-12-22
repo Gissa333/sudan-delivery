@@ -93,7 +93,9 @@ class CourierTest {
         val allowed = setOf(
             "status", "pickedUpAt", "onTheWayAt", "deliveredAt",
             "courierLat", "courierLng", "courierUpdatedAt",
-            "courierArrivedAt", "updatedAt"
+            "courierArrivedAt", "updatedAt",
+            "pickupPhoto", "pickupPhotoAt",
+            "deliveryPhoto", "deliveryPhotoAt"
         )
         val point = GeoPoint(15.51, 32.56)
 
@@ -105,10 +107,14 @@ class CourierTest {
         assertTrue(allowed.containsAll(arrived.keys))
 
         val picked = FirestoreJson.courierStagePatch(
-            CourierAction.PICKED_UP, OrderStatus.READY, point, 7_000L
+            CourierAction.PICKED_UP, OrderStatus.READY, point, 7_000L,
+            proofPhotoBase64 = "pickup-base64"
         )
         assertEquals("picked_up", picked["status"])
         assertEquals(7_000L, picked["pickedUpAt"])
+        assertEquals("pickup-base64", picked["pickupPhoto"])
+        assertEquals(7_000L, picked["pickupPhotoAt"])
+        assertFalse(picked.containsKey("deliveryPhoto"))
         assertTrue(allowed.containsAll(picked.keys))
 
         val onWay = FirestoreJson.courierStagePatch(
@@ -118,10 +124,15 @@ class CourierTest {
         assertEquals(8_000L, onWay["onTheWayAt"])
 
         val delivered = FirestoreJson.courierStagePatch(
-            CourierAction.DELIVERED, OrderStatus.ON_THE_WAY, point, 9_000L
+            CourierAction.DELIVERED, OrderStatus.ON_THE_WAY, point, 9_000L,
+            proofPhotoBase64 = "delivery-base64"
         )
         assertEquals("delivered", delivered["status"])
         assertEquals(9_000L, delivered["deliveredAt"])
+        assertEquals("delivery-base64", delivered["deliveryPhoto"])
+        assertEquals(9_000L, delivered["deliveryPhotoAt"])
+        assertFalse(delivered.containsKey("pickupPhoto"))
+        assertTrue(allowed.containsAll(delivered.keys))
 
         val locationOnly = FirestoreJson.courierStagePatch(
             null, OrderStatus.ON_THE_WAY, point, 10_000L

@@ -176,18 +176,22 @@ class FirebaseClient(private val settings: ServerSettings) {
      * ينقل توصيلي إلى مرحلته التالية (وصلت، استلمت، في الطريق،
      * تم التسليم) أو يحدّث موقعي الحي والحالة ثابتة، بكتابة
      * حقول المرحلة والموقع فقط كما تسمح قواعد الأمان.
+     * الاستلام والتسليم يشترطان [proofPhotoBase64] صورة إثبات
+     * تُرفع في التحديث نفسه مع الحالة وطابعها.
      */
     fun updateDeliveryStage(
         serverId: String,
         action: CourierAction?,
         currentStatus: OrderStatus,
-        location: GeoPoint?
+        location: GeoPoint?,
+        proofPhotoBase64: String? = null
     ) {
         ensureFreshToken()
         patchDocument(
             "orders", serverId,
             FirestoreJson.courierStagePatch(
-                action, currentStatus, location, System.currentTimeMillis()
+                action, currentStatus, location, System.currentTimeMillis(),
+                proofPhotoBase64
             )
         )
     }

@@ -175,6 +175,10 @@ class LocalStore(context: Context) {
                 .put("courierLng", order.courierLng)
                 .put("courierUpdatedAt", order.courierUpdatedAt)
                 .put("courierArrivedAt", order.courierArrivedAt)
+                // طابعا صورتي الإثبات فقط محليًا؛ نص Base64
+                // الكبير لا يُحفظ في التفضيلات ويُجلب من الخادم.
+                .put("pickupPhotoAt", order.pickupPhotoAt)
+                .put("deliveryPhotoAt", order.deliveryPhotoAt)
         }
 
         fun orderFromJson(json: JSONObject): Order? {
@@ -235,7 +239,9 @@ class LocalStore(context: Context) {
                     courierLat = json.optDouble("courierLat", 0.0),
                     courierLng = json.optDouble("courierLng", 0.0),
                     courierUpdatedAt = json.optLong("courierUpdatedAt"),
-                    courierArrivedAt = json.optLong("courierArrivedAt")
+                    courierArrivedAt = json.optLong("courierArrivedAt"),
+                    pickupPhotoAt = json.optLong("pickupPhotoAt"),
+                    deliveryPhotoAt = json.optLong("deliveryPhotoAt")
                 )
             } catch (e: Exception) {
                 null

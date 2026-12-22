@@ -10,6 +10,18 @@
     <uses-feature
         android:name="android.hardware.location"
         android:required="false" />
+    <!-- تصوير إثبات الاستلام والتسليم بتطبيق الكاميرا نفسه
+         (ACTION_IMAGE_CAPTURE) دون إذن كاميرا؛ الجهاز بلا
+         كاميرا يعمل بالتطبيق عدا مرحلتي الصورة. -->
+    <uses-feature
+        android:name="android.hardware.camera"
+        android:required="false" />
+    <!-- رؤية تطبيق كاميرا لفتحه والتحقق من وجوده (أندرويد 11+). -->
+    <queries>
+        <intent>
+            <action android:name="android.media.action.IMAGE_CAPTURE" />
+        </intent>
+    </queries>
 
     <application
         android:allowBackup="true"
@@ -27,6 +39,13 @@
                 <category android:name="android.intent.category.LAUNCHER" />
             </intent-filter>
         </activity>
+        <!-- ملف صورة الإثبات المؤقت الذي يكتب فيه تطبيق الكاميرا؛
+             غير مفتوح للخارج ولا يُمنح إلا URI الصورة بعينه. -->
+        <provider
+            android:name=".ProofPhotoProvider"
+            android:authorities="com.waqas.sudandelivery.proofphoto"
+            android:exported="false"
+            android:grantUriPermissions="true" />
     </application>
 
 </manifest>

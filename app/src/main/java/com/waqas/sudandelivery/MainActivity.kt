@@ -3,18 +3,25 @@ package com.waqas.sudandelivery
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
+import android.graphics.Bitmap
+import android.graphics.BitmapFactory
 import android.graphics.Color
+import android.graphics.Matrix
 import android.graphics.Typeface
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.ExifInterface
 import android.net.Uri
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.provider.MediaStore
+import android.util.Base64
 import android.text.InputType
 import android.view.Gravity
 import android.view.View
@@ -43,6 +50,7 @@ import com.waqas.sudandelivery.data.OrderLogic
 import com.waqas.sudandelivery.data.OrderStatus
 import com.waqas.sudandelivery.data.Pricing
 import com.waqas.sudandelivery.data.Profile
+import com.waqas.sudandelivery.data.ProofPhotoLogic
 import com.waqas.sudandelivery.data.ProviderType
 import com.waqas.sudandelivery.data.ServerSettings
 import com.waqas.sudandelivery.net.FirebaseClient
@@ -53,6 +61,8 @@ import com.waqas.sudandelivery.ui.IconDrawable
 import com.waqas.sudandelivery.ui.IconType
 import com.waqas.sudandelivery.ui.MapMarker
 import com.waqas.sudandelivery.ui.MapMarkerKind
+import java.io.ByteArrayOutputStream
+import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
 import java.util.Locale
@@ -66,7 +76,9 @@ import java.util.concurrent.Executors
  * منظومة خدماتنا الثلاثية، متصل بالخادم نفسه الذي يعمل عليه
  * تطبيقا العميل ومقدم الخدمة. يقبل المندوب الطلب الجاهز من
  * المقدم، ويحرّك مراحله من الوصول للمقدم والاستلام إلى الطريق
- * والتسليم، ويشارك موقعه الحي كل 10 ثوانٍ أثناء توصيله النشط
+ * والتسليم، ومرحلتا الاستلام والتسليم لا تتمّان إلا بعد
+ * تصوير الطلب بالكاميرا إثباتًا ومعاينة الصورة وتأكيدها،
+ * ويشارك موقعه الحي كل 10 ثوانٍ أثناء توصيله النشط
  * فيراه العميل على الخريطة حتى يصل إليه. الخادم خاص ومدمج
  * داخليًا، ولا يظهر ولا يُعدَّل من الواجهة.
  */
@@ -109,6 +121,20 @@ class MainActivity : Activity() {
     private var lastLiveSentAt: Long = 0L
     private var liveSharing: Boolean = false
 
+    /**
+     * مرحلة بانتظار صورة إثباتها من الكاميرا: الطلب ومرحلته
+     * وحالته قبلها واسم ملف الصورة المؤقت. تُحفظ في حالة
+     * الشاشة حتى لا تضيع إن أعاد النظام بناءها أثناء التصوير.
+     */
+    private data class PendingProof(
+        val serverId: String,
+        val action: CourierAction,
+        val status: OrderStatus,
+        val fileName: String
+    )
+
+    private var pendingProof: PendingProof? = null
+
     private lateinit var content: FrameLayout
     private val navItems = mutableMapOf<Tab, LinearLayout>()
     private var currentTab: Tab = Tab.READY
@@ -124,6 +150,26 @@ class MainActivity : Activity() {
         profile = local.loadProfile()
         settings = local.loadSettings()
         memberStatus = settings.memberStatus
+        // استعادة مرحلة كانت بانتظار صورة إثباتها قبل إعادة بناء الشاشة.
+        if (savedInstanceState != null) {
+            val serverId = savedInstanceState.getString(STATE_PROOF_SERVER_ID)
+            val action = CourierAction.values().firstOrNull {
+                it.name == savedInstanceState.getString(STATE_PROOF_ACTION)
+            }
+            val fileName = savedInstanceState.getString(STATE_PROOF_FILE)
+            if (!serverId.isNullOrBlank() && action != null &&
+                ProofPhotoLogic.requiresProofPhoto(action) && !fileName.isNullOrBlank()
+            ) {
+                pendingProof = PendingProof(
+                    serverId = serverId,
+                    action = action,
+                    status = OrderStatus.fromServer(
+                        savedInstanceState.getString(STATE_PROOF_STATUS)
+                    ),
+                    fileName = fileName
+                )
+            }
+        }
         myDeliveries = local.loadOrders()
         if (profile.hasLocation) {
             lastKnownPoint = GeoPoint(profile.latitude, profile.longitude)
@@ -176,6 +222,16 @@ class MainActivity : Activity() {
         mainHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         super.onDestroy()
+    }
+
+    override fun onSaveInstanceState(outState: Bundle) {
+        super.onSaveInstanceState(outState)
+        pendingProof?.let { pending ->
+            outState.putString(STATE_PROOF_SERVER_ID, pending.serverId)
+            outState.putString(STATE_PROOF_ACTION, pending.action.name)
+            outState.putString(STATE_PROOF_STATUS, pending.status.serverValue)
+            outState.putString(STATE_PROOF_FILE, pending.fileName)
+        }
     }
 
     @Deprecated("Deprecated in Java")
@@ -740,7 +796,11 @@ class MainActivity : Activity() {
             order.pickedUpAt, order.onTheWayAt, order.deliveredAt,
             order.cancelledAt, order.cancelReason,
             order.courierId, order.courierName, order.courierPhone,
-            order.courierArrivedAt
+            order.courierArrivedAt,
+            // طابعا صورتي الإثبات وطولاهما فقط، دون نص Base64
+            // الكبير نفسه في بصمة تُحسب كل 15 ثانية.
+            order.pickupPhotoAt, order.pickupPhoto.length,
+            order.deliveryPhotoAt, order.deliveryPhoto.length
         ).forEach { sb.append(it).append('\u001F') }
         order.lines.forEach { line ->
             sb.append(line.name).append('\u001F')
@@ -1093,6 +1153,11 @@ class MainActivity : Activity() {
 
     private companion object {
         const val LOCATION_REQUEST_CODE = 42
+        const val PROOF_PHOTO_REQUEST_CODE = 43
+        const val STATE_PROOF_SERVER_ID = "proofServerId"
+        const val STATE_PROOF_ACTION = "proofAction"
+        const val STATE_PROOF_STATUS = "proofStatus"
+        const val STATE_PROOF_FILE = "proofFile"
         const val TRACKING_REFRESH_MILLIS = 15_000L
         const val KEEP_ALIVE_INTERVAL_MILLIS = 15_000L
         const val LIVE_INTERVAL_MILLIS = 10_000L
@@ -1256,7 +1321,9 @@ class MainActivity : Activity() {
         } else {
             val next = CourierLogic.nextAction(order, settings.uid)
             if (next != null) {
-                val actionButton = btn(next.label) { advanceDelivery(order, next) }
+                val actionButton = btn(actionButtonLabel(next)) {
+                    advanceDelivery(order, next)
+                }
                 card.addView(actionButton, fullWidth(actionButton, topMarginDp = 12))
             }
         }
@@ -1331,27 +1398,299 @@ class MainActivity : Activity() {
         }
     }
 
-    /** ينقل توصيلي إلى مرحلته التالية على الخادم. */
+    /** نص زر المرحلة؛ مرحلتا الصورة تسمّيان التصوير صراحة. */
+    private fun actionButtonLabel(action: CourierAction): String = when (action) {
+        CourierAction.PICKED_UP -> "تصوير الطلب وإثبات الاستلام"
+        CourierAction.DELIVERED -> "تصوير الطلب وإثبات التسليم"
+        CourierAction.ARRIVED, CourierAction.ON_THE_WAY -> action.label
+    }
+
+    /**
+     * ينقل توصيلي إلى مرحلته التالية على الخادم. الاستلام
+     * والتسليم لا يبدآن إلا بتصوير الطلب بالكاميرا: صوّر،
+     * عاين، أكّد، فتُرفع الصورة مع تحديث المرحلة نفسه.
+     * إلغاء التصوير أو المعاينة يبقي المرحلة كما هي.
+     */
     private fun advanceDelivery(order: Order, action: CourierAction) {
         if (!canActOrWarn()) return
-        if (action == CourierAction.DELIVERED) {
-            confirm(
-                "تأكيد التسليم",
-                "سلّمت الطلب إلى ${order.customerName.ifBlank { "العميل" }} فعلًا؟"
-            ) {
-                doAdvanceDelivery(order, action)
-            }
+        if (ProofPhotoLogic.requiresProofPhoto(action)) {
+            captureProofPhoto(order.serverId, action, order.status)
         } else {
-            doAdvanceDelivery(order, action)
+            doAdvanceDelivery(order.serverId, action, order.status, null)
         }
     }
 
-    private fun doAdvanceDelivery(order: Order, action: CourierAction) {
+    /** يفتح تطبيق الكاميرا لتصوير الطلب في ملف مؤقت عندنا. */
+    private fun captureProofPhoto(
+        serverId: String,
+        action: CourierAction,
+        status: OrderStatus
+    ) {
+        val fileName = "proof_${action.name.lowercase()}_" +
+            "${System.currentTimeMillis()}.jpg"
+        val photoUri = ProofPhotoProvider.uriFor(fileName)
+        val intent = Intent(MediaStore.ACTION_IMAGE_CAPTURE).apply {
+            putExtra(MediaStore.EXTRA_OUTPUT, photoUri)
+            addFlags(
+                Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                    Intent.FLAG_GRANT_READ_URI_PERMISSION
+            )
+        }
+        // غياب أي تطبيق كاميرا: رسالة واضحة والمرحلة باقية.
+        if (intent.resolveActivity(packageManager) == null) {
+            toast(
+                "لا يوجد تطبيق كاميرا على هذا الجهاز، وتصوير الطلب " +
+                    "شرط لإتمام هذه المرحلة. ثبّت تطبيق كاميرا أو " +
+                    "فعّله ثم حاول مجددًا."
+            )
+            return
+        }
+        // منحة صريحة لكل تطبيق كاميرا مرشح، للأجهزة القديمة
+        // التي لا تكتفي بأعلام الـIntent.
+        try {
+            packageManager.queryIntentActivities(intent, 0).forEach { info ->
+                grantUriPermission(
+                    info.activityInfo.packageName, photoUri,
+                    Intent.FLAG_GRANT_WRITE_URI_PERMISSION or
+                        Intent.FLAG_GRANT_READ_URI_PERMISSION
+                )
+            }
+        } catch (e: Exception) {
+            // أعلام الـIntent تكفي عادة؛ لا نوقف التصوير لهذا.
+        }
+        pendingProof = PendingProof(serverId, action, status, fileName)
+        try {
+            @Suppress("DEPRECATION")
+            startActivityForResult(intent, PROOF_PHOTO_REQUEST_CODE)
+        } catch (e: ActivityNotFoundException) {
+            pendingProof = null
+            toast(
+                "لا يوجد تطبيق كاميرا على هذا الجهاز، وتصوير الطلب " +
+                    "شرط لإتمام هذه المرحلة. ثبّت تطبيق كاميرا أو " +
+                    "فعّله ثم حاول مجددًا."
+            )
+        } catch (e: Exception) {
+            pendingProof = null
+            toast("تعذر فتح الكاميرا الآن، حاول مجددًا.")
+        }
+    }
+
+    @Deprecated("Deprecated in Java")
+    override fun onActivityResult(requestCode: Int, resultCode: Int, data: Intent?) {
+        super.onActivityResult(requestCode, resultCode, data)
+        if (requestCode != PROOF_PHOTO_REQUEST_CODE) return
+        val pending = pendingProof ?: return
+        if (resultCode != Activity.RESULT_OK) {
+            // إلغاء التصوير يبقي المرحلة كما هي دون أي كتابة.
+            pendingProof = null
+            deleteProofFile(pending.fileName)
+            toast("أُلغي التصوير، فبقيت المرحلة كما هي دون تغيير.")
+            return
+        }
+        toast("جارٍ تجهيز صورة الإثبات…")
+        executor.execute {
+            val prepared = try {
+                prepareProofPhoto(pending.fileName, data)
+            } catch (e: Exception) {
+                null
+            }
+            mainHandler.post {
+                if (isFinishing || isDestroyed) return@post
+                if (prepared == null) {
+                    pendingProof = null
+                    deleteProofFile(pending.fileName)
+                    toast(
+                        "تعذر قراءة الصورة أو تصغيرها تحت الحد الآمن، " +
+                            "فبقيت المرحلة كما هي. صوّر الطلب مجددًا."
+                    )
+                } else {
+                    showProofPreview(pending, prepared.first, prepared.second)
+                }
+            }
+        }
+    }
+
+    /**
+     * معاينة الصورة قبل التأكيد: تأكيد المرحلة بالصورة، أو
+     * إعادة التصوير، أو إلغاء يبقي المرحلة كما هي.
+     */
+    private fun showProofPreview(
+        pending: PendingProof,
+        bitmap: Bitmap,
+        base64: String
+    ) {
+        val isPickup = pending.action == CourierAction.PICKED_UP
+        val image = ImageView(this).apply {
+            setImageBitmap(bitmap)
+            adjustViewBounds = true
+            scaleType = ImageView.ScaleType.FIT_CENTER
+            setPadding(dp(16), dp(8), dp(16), 0)
+            layoutParams = LinearLayout.LayoutParams(
+                ViewGroup.LayoutParams.MATCH_PARENT, dp(340)
+            )
+        }
+        AlertDialog.Builder(this)
+            .setTitle(
+                if (isPickup) "صورة إثبات الاستلام" else "صورة إثبات التسليم"
+            )
+            .setMessage(
+                if (isPickup) {
+                    "هذه صورة الطلب عند المقدم. أكّد الاستلام بها، " +
+                        "أو أعد التصوير إن لم تكن واضحة."
+                } else {
+                    "هذه صورة الطلب عند العميل. أكّد التسليم بها، " +
+                        "أو أعد التصوير إن لم تكن واضحة."
+                }
+            )
+            .setView(image)
+            .setPositiveButton(
+                if (isPickup) "تأكيد الاستلام" else "تأكيد التسليم"
+            ) { _, _ ->
+                pendingProof = null
+                deleteProofFile(pending.fileName)
+                doAdvanceDelivery(
+                    pending.serverId, pending.action, pending.status, base64
+                )
+            }
+            .setNeutralButton("إعادة التصوير") { _, _ ->
+                deleteProofFile(pending.fileName)
+                captureProofPhoto(pending.serverId, pending.action, pending.status)
+            }
+            .setNegativeButton("إلغاء") { _, _ ->
+                pendingProof = null
+                deleteProofFile(pending.fileName)
+                toast("أُلغي التأكيد، فبقيت المرحلة كما هي دون تغيير.")
+            }
+            .setOnCancelListener {
+                pendingProof = null
+                deleteProofFile(pending.fileName)
+                toast("أُلغي التأكيد، فبقيت المرحلة كما هي دون تغيير.")
+            }
+            .show()
+    }
+
+    /**
+     * يقرأ صورة الكاميرا ويصغّرها ويضغطها حتى يقع Base64 تحت
+     * الحد الآمن: أقصى 1024 بكسل وJPEG جودة 60 أولًا، وإن
+     * تجاوز الحجم نحو 300KB تنخفض الجودة والأبعاد تلقائيًا
+     * بمحاولات ProofPhotoLogic. يعيد الصورة للمعاينة ونص
+     * Base64 للرفع، أو null إن تعذرت القراءة أو بقيت كبيرة.
+     * يُستدعى في خيط خلفي.
+     */
+    private fun prepareProofPhoto(
+        fileName: String,
+        data: Intent?
+    ): Pair<Bitmap, String>? {
+        val source = decodeProofSource(fileName, data) ?: return null
+        for (attempt in ProofPhotoLogic.encodeAttempts) {
+            val (width, height) = ProofPhotoLogic.scaledDimensions(
+                source.width, source.height, attempt.maxDimensionPx
+            )
+            val scaled = if (width == source.width && height == source.height) {
+                source
+            } else {
+                Bitmap.createScaledBitmap(source, width, height, true)
+            }
+            val output = ByteArrayOutputStream()
+            val compressed = scaled.compress(
+                Bitmap.CompressFormat.JPEG, attempt.jpegQuality, output
+            )
+            if (!compressed) continue
+            val base64 = Base64.encodeToString(output.toByteArray(), Base64.NO_WRAP)
+            if (ProofPhotoLogic.fitsDocument(base64.length)) {
+                return scaled to base64
+            }
+        }
+        return null
+    }
+
+    /**
+     * يفك صورة الكاميرا من ملفها المؤقت مصغّرة العينة قرب
+     * 1024 بكسل ومدوّرة حسب اتجاهها المسجل، وإن أهمل تطبيق
+     * الكاميرا الملف ورجع بصورة مصغرة في الـIntent اعتمدها.
+     */
+    private fun decodeProofSource(fileName: String, data: Intent?): Bitmap? {
+        val file = proofFile(fileName)
+        if (file.exists() && file.length() > 0L) {
+            val bounds = BitmapFactory.Options().apply { inJustDecodeBounds = true }
+            BitmapFactory.decodeFile(file.absolutePath, bounds)
+            if (bounds.outWidth > 0 && bounds.outHeight > 0) {
+                var sample = 1
+                while (bounds.outWidth / (sample * 2) >=
+                    ProofPhotoLogic.MAX_DIMENSION_PX &&
+                    bounds.outHeight / (sample * 2) >=
+                    ProofPhotoLogic.MAX_DIMENSION_PX
+                ) {
+                    sample *= 2
+                }
+                val options = BitmapFactory.Options().apply {
+                    inSampleSize = sample
+                }
+                val decoded = BitmapFactory.decodeFile(file.absolutePath, options)
+                if (decoded != null) return rotateByExif(decoded, file)
+            }
+        }
+        @Suppress("DEPRECATION")
+        return data?.extras?.get("data") as? Bitmap
+    }
+
+    /** يدير الصورة حسب وسم الاتجاه الذي سجّلته الكاميرا. */
+    private fun rotateByExif(bitmap: Bitmap, file: File): Bitmap {
+        val degrees = try {
+            when (
+                ExifInterface(file.absolutePath).getAttributeInt(
+                    ExifInterface.TAG_ORIENTATION,
+                    ExifInterface.ORIENTATION_NORMAL
+                )
+            ) {
+                ExifInterface.ORIENTATION_ROTATE_90 -> 90f
+                ExifInterface.ORIENTATION_ROTATE_180 -> 180f
+                ExifInterface.ORIENTATION_ROTATE_270 -> 270f
+                else -> 0f
+            }
+        } catch (e: Exception) {
+            0f
+        }
+        if (degrees == 0f) return bitmap
+        val matrix = Matrix().apply { postRotate(degrees) }
+        return try {
+            Bitmap.createBitmap(bitmap, 0, 0, bitmap.width, bitmap.height, matrix, true)
+        } catch (e: Exception) {
+            bitmap
+        }
+    }
+
+    private fun proofFile(fileName: String): File =
+        File(File(cacheDir, ProofPhotoProvider.DIRECTORY), fileName)
+
+    /** يفك صورة إثبات محفوظة في الطلب (Base64) للعرض في تفاصيله. */
+    private fun proofPhotoBitmap(base64: String): Bitmap? = try {
+        val bytes = Base64.decode(base64, Base64.DEFAULT)
+        BitmapFactory.decodeByteArray(bytes, 0, bytes.size)
+    } catch (e: Exception) {
+        null
+    }
+
+    private fun deleteProofFile(fileName: String) {
+        try {
+            proofFile(fileName).delete()
+        } catch (e: Exception) {
+            // ملف مؤقت في الذاكرة المؤقتة؛ بقاؤه لا يضر.
+        }
+    }
+
+    private fun doAdvanceDelivery(
+        serverId: String,
+        action: CourierAction,
+        status: OrderStatus,
+        proofPhotoBase64: String?
+    ) {
         toast("جارٍ تحديث مرحلة التوصيل…")
         requestDeviceLocation { point ->
             runAsync({
                 FirebaseClient(settings).updateDeliveryStage(
-                    order.serverId, action, order.status, point ?: lastKnownPoint
+                    serverId, action, status, point ?: lastKnownPoint,
+                    proofPhotoBase64
                 )
                 local.saveSettings(settings)
                 null
@@ -1771,14 +2110,76 @@ class MainActivity : Activity() {
         }
         body.addView(stagesCard, fullWidth(stagesCard))
 
+        // صورتا إثبات الاستلام والتسليم كما صوّرهما المندوب.
+        if (order.hasPickupPhoto || order.hasDeliveryPhoto) {
+            body.addView(sectionTitle("صور الإثبات"))
+            val photosCard = cardBox()
+            fun addProofPhoto(label: String, base64: String, atMillis: Long) {
+                val bitmap = proofPhotoBitmap(base64) ?: return
+                photosCard.addView(
+                    tv(
+                        label + if (atMillis > 0L) {
+                            " — ${formatDate(atMillis)}"
+                        } else {
+                            ""
+                        },
+                        14f, Design.INK, bold = true
+                    )
+                )
+                val image = ImageView(this).apply {
+                    setImageBitmap(bitmap)
+                    adjustViewBounds = true
+                    scaleType = ImageView.ScaleType.FIT_CENTER
+                }
+                photosCard.addView(
+                    image,
+                    LinearLayout.LayoutParams(
+                        ViewGroup.LayoutParams.MATCH_PARENT, dp(220)
+                    ).apply { topMargin = dp(8); bottomMargin = dp(12) }
+                )
+            }
+            if (order.hasPickupPhoto) {
+                addProofPhoto(
+                    "إثبات الاستلام من المقدم",
+                    order.pickupPhoto, order.pickupPhotoAt
+                )
+            }
+            if (order.hasDeliveryPhoto) {
+                addProofPhoto(
+                    "إثبات التسليم عند العميل",
+                    order.deliveryPhoto, order.deliveryPhotoAt
+                )
+            }
+            body.addView(photosCard, fullWidth(photosCard))
+        }
+
         if (readyUnassigned) {
             val acceptButton = btn("قبول هذا الطلب") { acceptOrder(order) }
             body.addView(acceptButton, fullWidth(acceptButton, topMarginDp = 16))
         } else if (mine) {
             val next = CourierLogic.nextAction(order, settings.uid)
             if (next != null) {
-                val actionButton = btn(next.label) { advanceDelivery(order, next) }
+                val actionButton = btn(actionButtonLabel(next)) {
+                    advanceDelivery(order, next)
+                }
                 body.addView(actionButton, fullWidth(actionButton, topMarginDp = 16))
+                if (ProofPhotoLogic.requiresProofPhoto(next)) {
+                    body.addView(
+                        tv(
+                            if (next == CourierAction.PICKED_UP) {
+                                "لن تتم مرحلة الاستلام إلا بعد تصوير الطلب " +
+                                    "عند المقدم وتأكيد الصورة."
+                            } else {
+                                "لن تتم مرحلة التسليم إلا بعد تصوير الطلب " +
+                                    "عند العميل وتأكيد الصورة."
+                            },
+                            13f, Design.MUTED
+                        ).apply {
+                            gravity = Gravity.CENTER
+                            setPadding(0, dp(8), 0, 0)
+                        }
+                    )
+                }
             } else if (order.status == OrderStatus.DELIVERED) {
                 body.addView(
                     tv(
@@ -2127,7 +2528,7 @@ class MainActivity : Activity() {
         aboutTexts.addView(
             tv("خدماتنا — تطبيق التوصيل", 15f, Design.INK, bold = true)
         )
-        aboutTexts.addView(tv("الإصدار 1.0.1", 12f, Design.MUTED))
+        aboutTexts.addView(tv("الإصدار 1.0.2", 12f, Design.MUTED))
         aboutRow.addView(
             aboutTexts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)

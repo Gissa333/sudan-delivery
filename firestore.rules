@@ -22,7 +22,10 @@ rules_version = '2';
 //   status,createdAt,updatedAt,acceptedAt,preparingAt,readyAt,
 //   pickedUpAt,onTheWayAt,deliveredAt,cancelledAt,cancelReason,
 //   courierId,courierName,courierPhone,courierLat,courierLng,
-//   courierUpdatedAt,courierArrivedAt. الحالات الموحدة: pending,
+//   courierUpdatedAt,courierArrivedAt,pickupPhoto,pickupPhotoAt,
+//   deliveryPhoto,deliveryPhotoAt (صورتا إثبات الاستلام والتسليم
+//   JPEG مصغّرة Base64 يصوّرهما المندوب، كل واحدة نحو 300KB
+//   كحد أقصى حتى يبقى المستند دون حد 1MB). الحالات الموحدة: pending,
 //   accepted,preparing,ready,picked_up,on_the_way,delivered,
 //   cancelled (والقديمة REVIEW وغيرها مقروءة؛ إلغاؤها من العميل
 //   في مرحلة الانتظار مسموح كما في pending).
@@ -284,6 +287,8 @@ service cloud.firestore {
            'onTheWayAt', 'deliveredAt', 'cancelledAt', 'cancelReason',
            'courierId', 'courierName', 'courierPhone', 'courierLat',
            'courierLng', 'courierUpdatedAt', 'courierArrivedAt',
+           'pickupPhoto', 'pickupPhotoAt',
+           'deliveryPhoto', 'deliveryPhotoAt',
            // حقول توافق طلبات v1.1.0 والتجريبية
            'localId', 'type', 'title', 'lines', 'address', 'phone',
            'notes']);
@@ -330,7 +335,8 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['courierId', 'courierName', 'courierPhone',
                           'courierLat', 'courierLng',
                           'courierUpdatedAt', 'updatedAt']))
-        // المندوب المسند إليه يحدّث مراحل التوصيل وموقعه الحي فقط.
+        // المندوب المسند إليه يحدّث مراحل التوصيل وموقعه الحي
+        // وصورتي إثبات الاستلام والتسليم وطابعيهما فقط.
         || (signedIn()
           && memberActive()
           && resource.data.get('courierId', '') == request.auth.uid
@@ -339,6 +345,8 @@ service cloud.firestore {
           && request.resource.data.diff(resource.data).affectedKeys().hasOnly(['status', 'pickedUpAt', 'onTheWayAt',
                           'deliveredAt', 'courierLat', 'courierLng',
                           'courierUpdatedAt', 'courierArrivedAt',
+                          'pickupPhoto', 'pickupPhotoAt',
+                          'deliveryPhoto', 'deliveryPhotoAt',
                           'updatedAt']));
 
       // الحذف للأدمن فقط؛ العميل يلغي ولا يحذف.
