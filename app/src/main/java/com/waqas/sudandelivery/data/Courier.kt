@@ -30,7 +30,15 @@ enum class CourierAction(val label: String) {
     ARRIVED("وصلت للمقدم"),
     PICKED_UP("استلمت الطلب"),
     ON_THE_WAY("في الطريق للعميل"),
-    DELIVERED("تم التسليم")
+    DELIVERED("تم التسليم"),
+
+    // مراحل رحلة ترحيل المدارس عند السائق، ببروتوكولها الخاص:
+    // استلام الطالب بصورة، ووصوله للمدرسة بصورة، ثم العودة
+    // وإتمام الرحلة بصورة إن كان للرحلة وقت عودة.
+    TRIP_PICKED_UP("استلمت الطالب"),
+    TRIP_DELIVERED("وصلت الطالب للمدرسة"),
+    RETURNING("بدء رحلة العودة"),
+    TRIP_COMPLETED("إتمام الرحلة")
 }
 
 /**
@@ -46,14 +54,35 @@ object CourierLogic {
         OrderStatus.READY, OrderStatus.PICKED_UP, OrderStatus.ON_THE_WAY
     )
 
-    fun isActive(order: Order): Boolean = order.status in activeStatuses
+    /**
+     * توصيل نشط عند المندوب: طلب عادي بحالة نشطة، أو رحلة
+     * مدرسة بمرحلة نشطة من بروتوكولها (جاهزة مسندة، استلام
+     * الطالب، وصوله للمدرسة، العودة) ولو اختلفت status
+     * المرآة عنها.
+     */
+    fun isActive(order: Order): Boolean =
+        if (ServiceProtocolLogic.isSchool(order)) {
+            ServiceProtocolLogic.isActiveTrip(order) &&
+                order.status != OrderStatus.CANCELLED
+        } else {
+            order.status in activeStatuses
+        }
 
+    /** منجز: مسلم عادي، أو رحلة مدرسة مكتملة. */
     fun isDelivered(order: Order): Boolean =
-        order.status == OrderStatus.DELIVERED
+        order.status == OrderStatus.DELIVERED ||
+            ServiceProtocolLogic.isCompletedTrip(order)
 
-    /** طلب جاهز لم يقبله مندوب بعد، يظهر في قائمة الجاهزة. */
+    /**
+     * طلب جاهز لم يقبله مندوب بعد، يظهر في قائمة الجاهزة في
+     * قسمه: عادي بحالة ready، أو رحلة مدرسة trip_ready في
+     * «رحلات اليوم» ولو لم تكن status عندها ready.
+     */
     fun isReadyUnassigned(order: Order): Boolean =
-        order.status == OrderStatus.READY && order.courierId.isBlank()
+        order.courierId.isBlank() &&
+            (ServiceProtocolLogic.isTripReadyUnassigned(order) ||
+                (!ServiceProtocolLogic.isSchool(order) &&
+                    order.status == OrderStatus.READY))
 
     /** هل هذا الطلب مسند إليّ أنا؟ */
     fun isMine(order: Order, uid: String): Boolean =
@@ -66,6 +95,22 @@ object CourierLogic {
      */
     fun nextAction(order: Order, uid: String): CourierAction? {
         if (!isMine(order, uid)) return null
+        if (ServiceProtocolLogic.isSchool(order)) {
+            return when (ServiceProtocolLogic.effectiveStage(order)) {
+                "trip_ready" -> CourierAction.TRIP_PICKED_UP
+                "trip_picked_up" -> CourierAction.TRIP_DELIVERED
+                // وصل الطالب للمدرسة وبقيت عودة: يبدأها السائق،
+                // وإن لم يكن للرحلة وقت عودة أتمّها بصورة.
+                "trip_delivered" ->
+                    if (order.returnTime.isNotBlank()) {
+                        CourierAction.RETURNING
+                    } else {
+                        CourierAction.TRIP_COMPLETED
+                    }
+                "returning" -> CourierAction.TRIP_COMPLETED
+                else -> null
+            }
+        }
         return when (order.status) {
             OrderStatus.READY ->
                 if (order.courierArrivedAt <= 0L) CourierAction.ARRIVED
@@ -76,12 +121,34 @@ object CourierLogic {
         }
     }
 
-    /** الحالة التي يكتبها الإجراء؛ الوصول يبقي الحالة ready. */
+    /**
+     * الحالة المرآة التي يكتبها الإجراء؛ الوصول يبقي الحالة
+     * ready. رحلة المدرسة: استلام الطالب picked_up، ووصوله
+     * للمدرسة والعودة on_the_way (الرحلة لم تنتهِ بعد)،
+     * وإتمامها delivered. وصول بلا عودة يُكتب completed
+     * وdelivered معًا في رقعة المرحلة نفسها.
+     */
     fun statusFor(action: CourierAction): OrderStatus = when (action) {
         CourierAction.ARRIVED -> OrderStatus.READY
-        CourierAction.PICKED_UP -> OrderStatus.PICKED_UP
-        CourierAction.ON_THE_WAY -> OrderStatus.ON_THE_WAY
-        CourierAction.DELIVERED -> OrderStatus.DELIVERED
+        CourierAction.PICKED_UP,
+        CourierAction.TRIP_PICKED_UP -> OrderStatus.PICKED_UP
+        CourierAction.ON_THE_WAY,
+        CourierAction.TRIP_DELIVERED,
+        CourierAction.RETURNING -> OrderStatus.ON_THE_WAY
+        CourierAction.DELIVERED,
+        CourierAction.TRIP_COMPLETED -> OrderStatus.DELIVERED
+    }
+
+    /** مرحلة البروتوكول التي يكتبها إجراء المندوب/السائق. */
+    fun protocolStageFor(action: CourierAction): String = when (action) {
+        CourierAction.ARRIVED -> "ready"
+        CourierAction.PICKED_UP -> "picked_up"
+        CourierAction.ON_THE_WAY -> "on_the_way"
+        CourierAction.DELIVERED -> "delivered"
+        CourierAction.TRIP_PICKED_UP -> "trip_picked_up"
+        CourierAction.TRIP_DELIVERED -> "trip_delivered"
+        CourierAction.RETURNING -> "returning"
+        CourierAction.TRIP_COMPLETED -> "completed"
     }
 
     /**

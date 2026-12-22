@@ -149,7 +149,29 @@ data class Order(
     var pickupPhoto: String = "",
     var pickupPhotoAt: Long = 0L,
     var deliveryPhoto: String = "",
-    var deliveryPhotoAt: Long = 0L
+    var deliveryPhotoAt: Long = 0L,
+    // حقول بروتوكول الخدمة الموحدة (اختيارية، فارغة/صفر في
+    // الطلبات القديمة): نوع الخدمة ومرحلة بروتوكولها الخاصة،
+    // وبيانات اتفاق ترحيل المدارس والطالب والمدرسة ووقتا
+    // الذهاب والعودة، وصورة وصفة الصيدلية، والسعر المؤكد
+    // وملاحظتا البديل والتوفر، واسم السائق. الأزمنة millis
+    // والأسعار Long، ووقتا الذهاب والعودة نصان كما يعرضان
+    // (مثل "07:30"). انظر ServiceProtocol.kt للمراحل والأقسام.
+    var serviceType: String = "",
+    var protocolStage: String = "",
+    var agreementType: String = "",
+    var agreementPrice: Long = 0L,
+    var agreementStart: Long = 0L,
+    var agreementEnd: Long = 0L,
+    var pickupTime: String = "",
+    var returnTime: String = "",
+    var studentName: String = "",
+    var schoolName: String = "",
+    var prescriptionPhoto: String = "",
+    var confirmedPrice: Long = 0L,
+    var substituteNote: String = "",
+    var availabilityNote: String = "",
+    var driverName: String = ""
 ) {
     /** طلب من مقدم خدمة حقيقي على الخادم، لا من البيانات التجريبية. */
     val isRealProviderOrder: Boolean get() = providerId.isNotBlank()
@@ -164,6 +186,7 @@ data class Order(
         get() = GeoPoint(courierLat, courierLng).isValid
     val hasPickupPhoto: Boolean get() = pickupPhoto.isNotBlank()
     val hasDeliveryPhoto: Boolean get() = deliveryPhoto.isNotBlank()
+    val hasPrescriptionPhoto: Boolean get() = prescriptionPhoto.isNotBlank()
 
     /**
      * الحالة الفعلية المعروضة. طلبات الخادم والمقدمين الحقيقيين

@@ -41,23 +41,39 @@ object ProofPhotoLogic {
         EncodeAttempt(384, 30)
     )
 
-    /** مرحلتا الاستلام والتسليم لا تتمّان إلا بصورة إثبات. */
+    /**
+     * مراحل الاستلام والتسليم لا تتم إلا بصورة إثبات: استلام
+     * الطلب وتسليمه، واستلام الطالب ووصوله للمدرسة وإتمام
+     * رحلته بعد العودة. بدء العودة وحده بلا صورة.
+     */
     fun requiresProofPhoto(action: CourierAction?): Boolean =
-        action == CourierAction.PICKED_UP || action == CourierAction.DELIVERED
+        action == CourierAction.PICKED_UP ||
+            action == CourierAction.DELIVERED ||
+            action == CourierAction.TRIP_PICKED_UP ||
+            action == CourierAction.TRIP_DELIVERED ||
+            action == CourierAction.TRIP_COMPLETED
 
     /** حقل صورة الإثبات (Base64) في مستند الطلب لهذه المرحلة. */
     fun photoField(action: CourierAction): String = when (action) {
-        CourierAction.PICKED_UP -> "pickupPhoto"
-        CourierAction.DELIVERED -> "deliveryPhoto"
-        CourierAction.ARRIVED, CourierAction.ON_THE_WAY ->
+        CourierAction.PICKED_UP,
+        CourierAction.TRIP_PICKED_UP -> "pickupPhoto"
+        CourierAction.DELIVERED,
+        CourierAction.TRIP_DELIVERED,
+        CourierAction.TRIP_COMPLETED -> "deliveryPhoto"
+        CourierAction.ARRIVED, CourierAction.ON_THE_WAY,
+        CourierAction.RETURNING ->
             throw IllegalArgumentException("هذه المرحلة لا تشترط صورة إثبات: $action")
     }
 
     /** حقل طابع وقت صورة الإثبات (millis) في مستند الطلب. */
     fun photoAtField(action: CourierAction): String = when (action) {
-        CourierAction.PICKED_UP -> "pickupPhotoAt"
-        CourierAction.DELIVERED -> "deliveryPhotoAt"
-        CourierAction.ARRIVED, CourierAction.ON_THE_WAY ->
+        CourierAction.PICKED_UP,
+        CourierAction.TRIP_PICKED_UP -> "pickupPhotoAt"
+        CourierAction.DELIVERED,
+        CourierAction.TRIP_DELIVERED,
+        CourierAction.TRIP_COMPLETED -> "deliveryPhotoAt"
+        CourierAction.ARRIVED, CourierAction.ON_THE_WAY,
+        CourierAction.RETURNING ->
             throw IllegalArgumentException("هذه المرحلة لا تشترط صورة إثبات: $action")
     }
 

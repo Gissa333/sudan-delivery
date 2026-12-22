@@ -135,9 +135,25 @@ class FirebaseClient(private val settings: ServerSettings) {
      */
     fun fetchReadyOrders(): List<Order> {
         ensureFreshToken()
-        return runQuery(FirestoreJson.readyOrdersQueryBody(limit = 100))
+        val ready = runQuery(FirestoreJson.readyOrdersQueryBody(limit = 100))
             .map { (id, fields) -> FirestoreJson.orderFromFields(fields, id) }
-            .sortedByDescending { it.readyAt.takeIf { at -> at > 0L } ?: it.createdAt }
+        // رحلات مدارس اليوم trip_ready قد لا تكون status عندها
+        // ready، فتُجلب باستعلامها الخاص وتُدمج بلا تكرار.
+        // إن لم تُنشر قواعد قراءتها بعد بقيت الجاهزة العادية
+        // وحدها بدل أن يفشل التحميل كله.
+        val trips = try {
+            runQuery(FirestoreJson.tripReadyOrdersQueryBody(limit = 100))
+                .map { (id, fields) ->
+                    FirestoreJson.orderFromFields(fields, id)
+                }
+        } catch (e: FirebaseException) {
+            emptyList()
+        }
+        return (ready + trips)
+            .distinctBy { it.serverId }
+            .sortedByDescending {
+                it.readyAt.takeIf { at -> at > 0L } ?: it.createdAt
+            }
     }
 
     /** يجلب توصيلاتي المسندة إليّ حيث courierId هو معرّفي، الأحدث أولًا. */
@@ -162,12 +178,17 @@ class FirebaseClient(private val settings: ServerSettings) {
      * وطابعه فقط، والحالة باقية ready كما تفرض قواعد الأمان،
      * فلا يقبله مندوبان معًا.
      */
-    fun acceptOrder(serverId: String, courier: Courier, location: GeoPoint?) {
+    fun acceptOrder(
+        serverId: String,
+        courier: Courier,
+        location: GeoPoint?,
+        order: Order? = null
+    ) {
         ensureFreshToken()
         patchDocument(
             "orders", serverId,
             FirestoreJson.courierAcceptPatch(
-                courier, location, System.currentTimeMillis()
+                courier, location, System.currentTimeMillis(), order
             )
         )
     }
@@ -184,14 +205,15 @@ class FirebaseClient(private val settings: ServerSettings) {
         action: CourierAction?,
         currentStatus: OrderStatus,
         location: GeoPoint?,
-        proofPhotoBase64: String? = null
+        proofPhotoBase64: String? = null,
+        order: Order? = null
     ) {
         ensureFreshToken()
         patchDocument(
             "orders", serverId,
             FirestoreJson.courierStagePatch(
                 action, currentStatus, location, System.currentTimeMillis(),
-                proofPhotoBase64
+                proofPhotoBase64, order
             )
         )
     }

@@ -55,6 +55,7 @@ import com.waqas.sudandelivery.data.CourierEvent
 import com.waqas.sudandelivery.data.CourierEventKind
 import com.waqas.sudandelivery.data.CourierEventLogic
 import com.waqas.sudandelivery.data.CourierLogic
+import com.waqas.sudandelivery.data.CourierServiceSection
 import com.waqas.sudandelivery.data.CourierSnapshot
 import com.waqas.sudandelivery.data.GeoMath
 import com.waqas.sudandelivery.data.GeoPoint
@@ -69,6 +70,7 @@ import com.waqas.sudandelivery.data.Profile
 import com.waqas.sudandelivery.data.ProofPhotoLogic
 import com.waqas.sudandelivery.data.ProviderType
 import com.waqas.sudandelivery.data.ServerSettings
+import com.waqas.sudandelivery.data.ServiceProtocolLogic
 import com.waqas.sudandelivery.net.FirebaseClient
 import com.waqas.sudandelivery.net.FirebaseException
 import com.waqas.sudandelivery.ui.Design
@@ -114,6 +116,14 @@ class MainActivity : Activity() {
     private var myCourier: Courier? = null
     private var readyOrders: MutableList<Order> = mutableListOf()
     private var myDeliveries: MutableList<Order> = mutableListOf()
+
+    /**
+     * قسم الخدمة المعروض الآن في الجاهزة وتوصيلي وسجلي:
+     * مطاعم أو بقالة أو صيدلية أو ترحيل مدارس، كل قسم
+     * بطلباته ومراحل بروتوكوله فقط دون خلط بغيره.
+     */
+    private var selectedSection: CourierServiceSection =
+        CourierServiceSection.RESTAURANT
     private var dataLoadAttempted: Boolean = false
 
     /** تحميل بيانات واحد جارٍ الآن؛ لا يبدأ تحميل ثانٍ فوقه أبدًا. */
@@ -939,7 +949,16 @@ class MainActivity : Activity() {
             // طابعا صورتي الإثبات وطولاهما فقط، دون نص Base64
             // الكبير نفسه في بصمة تُحسب كل 3 ثوانٍ.
             order.pickupPhotoAt, order.pickupPhoto.length,
-            order.deliveryPhotoAt, order.deliveryPhoto.length
+            order.deliveryPhotoAt, order.deliveryPhoto.length,
+            // حقول البروتوكول المعروضة، وطول صورة الوصفة فقط
+            order.serviceType, order.protocolStage,
+            order.agreementType, order.agreementPrice,
+            order.agreementStart, order.agreementEnd,
+            order.pickupTime, order.returnTime,
+            order.studentName, order.schoolName,
+            order.prescriptionPhoto.length,
+            order.confirmedPrice, order.substituteNote,
+            order.availabilityNote, order.driverName
         ).forEach { sb.append(it).append('\u001F') }
         order.lines.forEach { line ->
             sb.append(line.name).append('\u001F')
@@ -1253,6 +1272,8 @@ class MainActivity : Activity() {
                 else "عرض توصيلي"
             ) { _, _ ->
                 alertDialog = null
+                // التنبيه يفتح قسم خدمته وحده لا قسمًا آخر.
+                selectedSection = first.section
                 when (targetTab) {
                     Tab.READY -> replaceRoot(Tab.READY) { readyScreen() }
                     else -> replaceRoot(Tab.CURRENT) { currentScreen() }
@@ -1698,7 +1719,8 @@ class MainActivity : Activity() {
             val client = FirebaseClient(settings)
             active.forEach { order ->
                 client.updateDeliveryStage(
-                    order.serverId, null, order.status, point
+                    order.serverId, null, order.status, point,
+                    order = order
                 )
                 order.courierLat = point.lat
                 order.courierLng = point.lng
@@ -1746,6 +1768,123 @@ class MainActivity : Activity() {
         const val LIVE_INTERVAL_MILLIS = 10_000L
     }
 
+
+    // ---------- أقسام الخدمة المنفصلة وبروتوكول كل قسم ----------
+
+    /**
+     * شرائح أقسام الخدمة بعدّاد كل قسم: مطاعم، بقالة،
+     * صيدلية، ترحيل مدارس (و«أخرى» إن وُجدت طلباتها حتى
+     * لا تختفي). اختيار قسم يعرض طلباته ومراحله فقط.
+     */
+    private fun sectionChips(orders: List<Order>): View {
+        val sections = CourierServiceSection.mainSections +
+            if (orders.any {
+                    ServiceProtocolLogic.sectionOf(it) ==
+                        CourierServiceSection.OTHER
+                } ||
+                selectedSection == CourierServiceSection.OTHER
+            ) {
+                listOf(CourierServiceSection.OTHER)
+            } else {
+                emptyList()
+            }
+        val labels = sections.map { section ->
+            val count = ServiceProtocolLogic.inSection(orders, section).size
+            "${section.shortLabel} ($count)"
+        }
+        val initial = sections.indexOf(selectedSection)
+            .takeIf { it >= 0 } ?: 0
+        return chipGroup(labels, initial) { index ->
+            selectedSection = sections[index]
+            refresh()
+        }
+    }
+
+    /** شريحة مرحلة بروتوكول الطلب في قسمه. */
+    private fun protocolStageChip(order: Order): TextView {
+        val stage = ServiceProtocolLogic.effectiveStage(order)
+        val (bg, fg) = when (stage) {
+            "trip_ready", "ready" -> Design.GOLD_SOFT to Design.GOLD_DEEP
+            "trip_picked_up", "picked_up", "on_the_way", "returning" ->
+                Design.VIOLET_SOFT to Design.VIOLET
+            "completed", "delivered", "trip_delivered" ->
+                Design.GREEN_SOFT to Design.GREEN
+            "cancelled" -> Design.RED_SOFT to Design.RED
+            else -> Design.SKY_SOFT to Design.SKY
+        }
+        return tv(
+            ServiceProtocolLogic.stageLabel(stage), 12f, fg, bold = true
+        ).apply {
+            background = Design.pill(this@MainActivity, bg)
+            setPadding(dp(12), dp(5), dp(12), dp(5))
+            gravity = Gravity.CENTER
+        }
+    }
+
+    /**
+     * سطور ملاحظات البروتوكول التي تهم المندوب في قسمه:
+     * السعر المؤكد وملاحظة البديل وملاحظة التوفر وصورة
+     * الوصفة في الصيدلية والبقالة والمطاعم.
+     */
+    private fun protocolNoteLines(order: Order): List<String> {
+        val lines = mutableListOf<String>()
+        if (order.confirmedPrice > 0L) {
+            lines.add(
+                "السعر المؤكد: ${Pricing.formatSdg(order.confirmedPrice)}"
+            )
+        }
+        if (order.substituteNote.isNotBlank()) {
+            lines.add("البديل: ${order.substituteNote}")
+        }
+        if (order.availabilityNote.isNotBlank()) {
+            lines.add("التوفر: ${order.availabilityNote}")
+        }
+        if (order.hasPrescriptionPhoto) {
+            lines.add("مرفقة صورة وصفة طبية، راجعها في تفاصيل الطلب.")
+        }
+        return lines
+    }
+
+    /** سطور رحلة مدرسة: الطالب والمدرسة والوقتان والعنوان والاتفاق. */
+    private fun schoolTripLines(order: Order): List<String> {
+        val lines = mutableListOf<String>()
+        lines.add(
+            "الطالب: ${order.studentName.ifBlank { "طالب" }}" +
+                if (order.schoolName.isNotBlank()) {
+                    " — المدرسة: ${order.schoolName}"
+                } else {
+                    ""
+                }
+        )
+        val times = mutableListOf<String>()
+        if (order.pickupTime.isNotBlank()) {
+            times.add("الذهاب ${order.pickupTime}")
+        }
+        if (order.returnTime.isNotBlank()) {
+            times.add("العودة ${order.returnTime}")
+        }
+        if (times.isNotEmpty()) lines.add("الوقت: " + times.joinToString(" • "))
+        val address = listOf(order.customerDistrict, order.address)
+            .filter { it.isNotBlank() }.joinToString(" — ")
+        if (address.isNotBlank()) lines.add("العنوان: $address")
+        if (order.agreementType.isNotBlank() || order.agreementPrice > 0L) {
+            var agreement = "الاتفاق: " +
+                ServiceProtocolLogic.agreementTypeLabel(order.agreementType)
+            if (order.agreementPrice > 0L) {
+                agreement += " — ${Pricing.formatSdg(order.agreementPrice)}"
+            }
+            if (order.agreementStart > 0L && order.agreementEnd > 0L) {
+                agreement += " (${formatDate(order.agreementStart)}" +
+                    " إلى ${formatDate(order.agreementEnd)})"
+            }
+            lines.add(agreement)
+        }
+        if (order.driverName.isNotBlank()) {
+            lines.add("السائق: ${order.driverName}")
+        }
+        return lines
+    }
+
     // ---------- الطلبات الجاهزة للاستلام ----------
 
     private fun readyScreen(): View {
@@ -1754,17 +1893,36 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
+        // قسم واحد فقط: رحلات مدارس اليوم trip_ready في قسم
+        // المدارس، والجاهزة ready في أقسامها، بلا خلط.
+        val sectionReady = readyOrders.filter { order ->
+            ServiceProtocolLogic.sectionOf(order) == selectedSection &&
+                CourierLogic.isReadyUnassigned(order)
+        }
+        val isSchoolSection =
+            selectedSection == CourierServiceSection.SCHOOL_TRANSPORT
         page.addView(
             tabHeader(
-                "طلبات جاهزة للاستلام",
+                if (isSchoolSection) {
+                    "رحلات اليوم — ترحيل مدارس"
+                } else {
+                    "طلبات ${selectedSection.label} الجاهزة"
+                },
                 when {
                     !settings.isSignedIn ->
                         "سجّل الدخول كمندوب توصيل لترى الطلبات الجاهزة"
                     myCourier == null ->
                         "أكمل ملفك كمندوب أولًا حتى تستطيع قبول الطلبات"
-                    readyOrders.isNotEmpty() ->
-                        "في ${readyOrders.size} طلب جاهز بانتظار مندوب"
-                    else -> "طلبات المقدمين الجاهزة تظهر هنا أول ما تجهز"
+                    sectionReady.isNotEmpty() && isSchoolSection ->
+                        "في ${sectionReady.size} رحلة جاهزة اليوم بانتظار سائق"
+                    sectionReady.isNotEmpty() ->
+                        "في ${sectionReady.size} طلب ${selectedSection.label} " +
+                            "جاهز بانتظار مندوب"
+                    isSchoolSection ->
+                        "رحلات المدارس الجاهزة اليوم تظهر هنا أول ما تجهز"
+                    else ->
+                        "طلبات ${selectedSection.label} الجاهزة تظهر هنا " +
+                            "أول ما تجهز"
                 }
             )
         )
@@ -1783,6 +1941,8 @@ class MainActivity : Activity() {
                 toast("جارٍ تحديث الطلبات الجاهزة…")
             }
             body.addView(refreshButton, fullWidth(refreshButton, topMarginDp = 4))
+            val chips = sectionChips(readyOrders)
+            body.addView(chips, fullWidth(chips, topMarginDp = 10))
             if (myCourier == null) {
                 val setupCard = cardBox(Design.GOLD_SOFT)
                 setupCard.addView(
@@ -1814,7 +1974,7 @@ class MainActivity : Activity() {
                 activeCard.addView(goButton, fullWidth(goButton, topMarginDp = 12))
                 body.addView(activeCard, fullWidth(activeCard, topMarginDp = 10))
             }
-            if (readyOrders.isEmpty()) {
+            if (sectionReady.isEmpty()) {
                 body.addView(spacer(28))
                 body.addView(iconBadge(IconType.BOX, Design.SAND, Design.GOLD_DEEP, 84).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
@@ -1824,13 +1984,21 @@ class MainActivity : Activity() {
                 body.addView(spacer(12))
                 body.addView(
                     tv(
-                        "ما في طلبات جاهزة الآن. أول ما يجهز طلب عند مقدم خدمة " +
-                            "يظهر هنا برسوم توصيله ومسافته.",
+                        if (isSchoolSection) {
+                            "ما في رحلات مدارس جاهزة اليوم الآن. أول ما تجهز " +
+                                "رحلة تظهر هنا بالطالب والمدرسة ووقتي الذهاب والعودة."
+                        } else {
+                            "ما في طلبات ${selectedSection.label} جاهزة الآن. " +
+                                "أول ما يجهز طلب يظهر هنا برسوم توصيله ومسافته."
+                        },
                         15f, Design.MUTED
                     ).apply { gravity = Gravity.CENTER }
                 )
             } else {
-                readyOrders.forEach { order ->
+                if (isSchoolSection) {
+                    body.addView(sectionTitle("رحلات اليوم"))
+                }
+                sectionReady.forEach { order ->
                     val card = orderCard(order, ready = true)
                     body.addView(card, fullWidth(card, topMarginDp = 10))
                 }
@@ -1842,6 +2010,7 @@ class MainActivity : Activity() {
 
     /** بطاقة طلب في الجاهزة أو توصيلي أو السجل. */
     private fun orderCard(order: Order, ready: Boolean = false): View {
+        val isSchool = ServiceProtocolLogic.isSchool(order)
         val card = cardBox()
         val row = LinearLayout(this).apply {
             orientation = LinearLayout.HORIZONTAL
@@ -1863,46 +2032,71 @@ class MainActivity : Activity() {
         }
         texts.addView(
             tv(
-                order.providerName.ifBlank { "مقدم خدمة" } +
-                    if (order.providerDistrict.isNotBlank()) {
-                        " — ${order.providerDistrict}"
-                    } else {
-                        ""
-                    },
+                if (isSchool) {
+                    "الطالب: ${order.studentName.ifBlank { "طالب" }}"
+                } else {
+                    order.providerName.ifBlank { "مقدم خدمة" } +
+                        if (order.providerDistrict.isNotBlank()) {
+                            " — ${order.providerDistrict}"
+                        } else {
+                            ""
+                        }
+                },
                 16f, Design.INK, bold = true
             )
         )
         texts.addView(
             tv(
-                "إلى: ${order.customerName.ifBlank { "عميل" }}" +
-                    if (order.customerDistrict.isNotBlank()) {
-                        " — ${order.customerDistrict}"
-                    } else {
-                        ""
-                    },
+                if (isSchool) {
+                    "المدرسة: " +
+                        order.schoolName.ifBlank {
+                            order.providerName.ifBlank { "مدرسة" }
+                        }
+                } else {
+                    "إلى: ${order.customerName.ifBlank { "عميل" }}" +
+                        if (order.customerDistrict.isNotBlank()) {
+                            " — ${order.customerDistrict}"
+                        } else {
+                            ""
+                        }
+                },
                 13f, Design.MUTED
             )
         )
+        // بيانات قسم الطلب وحده: رحلة المدرسة بوقتيها وعنوانها
+        // واتفاقها، وغيرها بملاحظات بروتوكوله (بديل/سعر مؤكد).
+        val sectionLines = if (isSchool) {
+            schoolTripLines(order).drop(1)
+        } else {
+            protocolNoteLines(order)
+        }
+        sectionLines.forEach { line ->
+            texts.addView(tv(line, 13f, Design.GOLD_DEEP, bold = true))
+        }
         val distanceText = routeDistanceText(order)
         if (distanceText.isNotBlank()) {
             texts.addView(tv(distanceText, 12f, Design.SKY, bold = true))
         }
-        texts.addView(
-            tv(
-                "رسوم التوصيل: ${Pricing.formatSdg(order.deliveryFee)}" +
-                    " • الإجمالي: ${Pricing.formatSdg(order.total)}",
-                14f, Design.GREEN, bold = true
+        if (!isSchool || order.deliveryFee > 0L || order.total > 0L) {
+            texts.addView(
+                tv(
+                    "رسوم التوصيل: ${Pricing.formatSdg(order.deliveryFee)}" +
+                        " • الإجمالي: ${Pricing.formatSdg(order.total)}",
+                    14f, Design.GREEN, bold = true
+                )
             )
-        )
+        }
         texts.addView(tv(formatDate(order.createdAt), 12f, Design.MUTED))
         row.addView(
             texts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        row.addView(statusChip(order.status))
+        row.addView(protocolStageChip(order))
         card.addView(row)
         if (ready) {
-            val acceptButton = btn("قبول هذا الطلب") { acceptOrder(order) }
+            val acceptButton = btn(
+                if (isSchool) "قبول هذه الرحلة" else "قبول هذا الطلب"
+            ) { acceptOrder(order) }
             card.addView(acceptButton, fullWidth(acceptButton, topMarginDp = 12))
         } else {
             val next = CourierLogic.nextAction(order, settings.uid)
@@ -1955,24 +2149,50 @@ class MainActivity : Activity() {
             replaceRoot(Tab.PROFILE) { profileScreen() }
             return
         }
+        val isSchool = ServiceProtocolLogic.isSchool(order)
         confirm(
-            "قبول الطلب",
-            "ستستلم طلب ${order.providerName} وتوصله إلى " +
-                "${order.customerName.ifBlank { "العميل" }} " +
-                "برسوم توصيل ${Pricing.formatSdg(order.deliveryFee)}. متأكد؟"
+            if (isSchool) "قبول الرحلة" else "قبول الطلب",
+            if (isSchool) {
+                "ستكون سائق رحلة الطالب " +
+                    "${order.studentName.ifBlank { "الطالب" }} إلى " +
+                    "${order.schoolName.ifBlank { "المدرسة" }}" +
+                    (if (order.pickupTime.isNotBlank()) {
+                        "، الذهاب ${order.pickupTime}"
+                    } else {
+                        ""
+                    }) +
+                    (if (order.returnTime.isNotBlank()) {
+                        " والعودة ${order.returnTime}"
+                    } else {
+                        ""
+                    }) + ". متأكد؟"
+            } else {
+                "ستستلم طلب ${order.providerName} وتوصله إلى " +
+                    "${order.customerName.ifBlank { "العميل" }} " +
+                    "برسوم توصيل ${Pricing.formatSdg(order.deliveryFee)}. متأكد؟"
+            }
         ) {
-            toast("جارٍ قبول الطلب…")
+            toast(if (isSchool) "جارٍ قبول الرحلة…" else "جارٍ قبول الطلب…")
             markSelfAction(order.serverId)
             requestDeviceLocation { point ->
                 runAsync({
                     FirebaseClient(settings).acceptOrder(
-                        order.serverId, courier, point ?: lastKnownPoint
+                        order.serverId, courier, point ?: lastKnownPoint,
+                        order
                     )
                     local.saveSettings(settings)
                     null
                 }) { error ->
                     if (error == null) {
-                        toast("قبلت الطلب، توجه للمقدم لاستلامه.")
+                        toast(
+                            if (isSchool) {
+                                "قبلت الرحلة، توجه لاستلام الطالب في وقته."
+                            } else {
+                                "قبلت الطلب، توجه للمقدم لاستلامه."
+                            }
+                        )
+                        selectedSection =
+                            ServiceProtocolLogic.sectionOf(order)
                         loadAll(force = true) {
                             replaceRoot(Tab.CURRENT) { currentScreen() }
                         }
@@ -1989,7 +2209,11 @@ class MainActivity : Activity() {
     private fun actionButtonLabel(action: CourierAction): String = when (action) {
         CourierAction.PICKED_UP -> "تصوير الطلب وإثبات الاستلام"
         CourierAction.DELIVERED -> "تصوير الطلب وإثبات التسليم"
-        CourierAction.ARRIVED, CourierAction.ON_THE_WAY -> action.label
+        CourierAction.TRIP_PICKED_UP -> "تصوير وإثبات استلام الطالب"
+        CourierAction.TRIP_DELIVERED -> "تصوير وإثبات وصول الطالب للمدرسة"
+        CourierAction.TRIP_COMPLETED -> "تصوير وإثبات إتمام الرحلة"
+        CourierAction.ARRIVED, CourierAction.ON_THE_WAY,
+        CourierAction.RETURNING -> action.label
     }
 
     /**
@@ -2106,7 +2330,8 @@ class MainActivity : Activity() {
         bitmap: Bitmap,
         base64: String
     ) {
-        val isPickup = pending.action == CourierAction.PICKED_UP
+        val isPickup = pending.action == CourierAction.PICKED_UP ||
+            pending.action == CourierAction.TRIP_PICKED_UP
         val image = ImageView(this).apply {
             setImageBitmap(bitmap)
             adjustViewBounds = true
@@ -2118,20 +2343,45 @@ class MainActivity : Activity() {
         }
         AlertDialog.Builder(this)
             .setTitle(
-                if (isPickup) "صورة إثبات الاستلام" else "صورة إثبات التسليم"
+                when (pending.action) {
+                    CourierAction.TRIP_PICKED_UP -> "صورة إثبات استلام الطالب"
+                    CourierAction.TRIP_DELIVERED ->
+                        "صورة إثبات وصول الطالب للمدرسة"
+                    CourierAction.TRIP_COMPLETED -> "صورة إثبات إتمام الرحلة"
+                    else ->
+                        if (isPickup) "صورة إثبات الاستلام"
+                        else "صورة إثبات التسليم"
+                }
             )
             .setMessage(
-                if (isPickup) {
-                    "هذه صورة الطلب عند المقدم. أكّد الاستلام بها، " +
-                        "أو أعد التصوير إن لم تكن واضحة."
-                } else {
-                    "هذه صورة الطلب عند العميل. أكّد التسليم بها، " +
-                        "أو أعد التصوير إن لم تكن واضحة."
+                when (pending.action) {
+                    CourierAction.TRIP_PICKED_UP ->
+                        "هذه صورة إثبات استلام الطالب. أكّد الاستلام بها، " +
+                            "أو أعد التصوير إن لم تكن واضحة."
+                    CourierAction.TRIP_DELIVERED ->
+                        "هذه صورة إثبات وصول الطالب للمدرسة. أكّد الوصول " +
+                            "بها، أو أعد التصوير إن لم تكن واضحة."
+                    CourierAction.TRIP_COMPLETED ->
+                        "هذه صورة إثبات إتمام الرحلة. أكّد الإتمام بها، " +
+                            "أو أعد التصوير إن لم تكن واضحة."
+                    else -> if (isPickup) {
+                        "هذه صورة الطلب عند المقدم. أكّد الاستلام بها، " +
+                            "أو أعد التصوير إن لم تكن واضحة."
+                    } else {
+                        "هذه صورة الطلب عند العميل. أكّد التسليم بها، " +
+                            "أو أعد التصوير إن لم تكن واضحة."
+                    }
                 }
             )
             .setView(image)
             .setPositiveButton(
-                if (isPickup) "تأكيد الاستلام" else "تأكيد التسليم"
+                when (pending.action) {
+                    CourierAction.TRIP_PICKED_UP -> "تأكيد استلام الطالب"
+                    CourierAction.TRIP_DELIVERED -> "تأكيد الوصول للمدرسة"
+                    CourierAction.TRIP_COMPLETED -> "تأكيد إتمام الرحلة"
+                    else ->
+                        if (isPickup) "تأكيد الاستلام" else "تأكيد التسليم"
+                }
             ) { _, _ ->
                 pendingProof = null
                 deleteProofFile(pending.fileName)
@@ -2274,11 +2524,12 @@ class MainActivity : Activity() {
     ) {
         toast("جارٍ تحديث مرحلة التوصيل…")
         markSelfAction(serverId)
+        val order = findOrder(serverId)
         requestDeviceLocation { point ->
             runAsync({
                 FirebaseClient(settings).updateDeliveryStage(
                     serverId, action, status, point ?: lastKnownPoint,
-                    proofPhotoBase64
+                    proofPhotoBase64, order
                 )
                 local.saveSettings(settings)
                 null
@@ -2290,9 +2541,26 @@ class MainActivity : Activity() {
                             CourierAction.PICKED_UP -> "استلمت الطلب، توجه للعميل."
                             CourierAction.ON_THE_WAY -> "أنت في الطريق، العميل يراك على الخريطة."
                             CourierAction.DELIVERED -> "تم التسليم، يعطيك العافية."
+                            CourierAction.TRIP_PICKED_UP ->
+                                "استلمت الطالب، توجه به إلى المدرسة."
+                            CourierAction.TRIP_DELIVERED ->
+                                if (order != null &&
+                                    order.returnTime.isNotBlank()
+                                ) {
+                                    "وصل الطالب للمدرسة، وبقيت رحلة العودة."
+                                } else {
+                                    "وصل الطالب للمدرسة واكتملت الرحلة، يعطيك العافية."
+                                }
+                            CourierAction.RETURNING -> "بدأت رحلة العودة."
+                            CourierAction.TRIP_COMPLETED ->
+                                "اكتملت الرحلة، يعطيك العافية."
                         }
                     )
-                    if (action == CourierAction.DELIVERED) {
+                    val finished = action == CourierAction.DELIVERED ||
+                        action == CourierAction.TRIP_COMPLETED ||
+                        (action == CourierAction.TRIP_DELIVERED &&
+                            (order == null || order.returnTime.isBlank()))
+                    if (finished) {
                         stopLiveSharing()
                     } else {
                         startLiveSharingIfNeeded()
@@ -2314,12 +2582,24 @@ class MainActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
         val active = activeDeliveries()
+        val sectionActive = ServiceProtocolLogic.inSection(
+            active, selectedSection
+        )
+        val isSchoolSection =
+            selectedSection == CourierServiceSection.SCHOOL_TRANSPORT
         page.addView(
             tabHeader(
-                "توصيلي الحالي",
+                if (isSchoolSection) {
+                    "رحلاتي اليوم — ترحيل مدارس"
+                } else {
+                    "توصيلي الحالي — ${selectedSection.label}"
+                },
                 when {
                     !settings.isSignedIn -> "سجّل الدخول كمندوب لترى توصيلك الحالي"
-                    active.isEmpty() -> "ما عندك توصيل نشط الآن"
+                    sectionActive.isEmpty() && isSchoolSection ->
+                        "ما عندك رحلة مدرسة نشطة الآن"
+                    sectionActive.isEmpty() ->
+                        "ما عندك توصيل ${selectedSection.label} نشط الآن"
                     liveSharing -> "موقعك الحي يُشارك مع العميل كل 10 ثوانٍ"
                     else -> "افتح إذن الموقع حتى يراك العميل على الخريطة"
                 }
@@ -2338,7 +2618,9 @@ class MainActivity : Activity() {
                 toast("جارٍ تحديث توصيلك…")
             }
             body.addView(refreshButton, fullWidth(refreshButton, topMarginDp = 4))
-            if (active.isEmpty()) {
+            val chips = sectionChips(active)
+            body.addView(chips, fullWidth(chips, topMarginDp = 10))
+            if (sectionActive.isEmpty()) {
                 body.addView(spacer(28))
                 body.addView(iconBadge(IconType.TRUCK, Design.SAND, Design.GOLD_DEEP, 84).apply {
                     layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
@@ -2348,8 +2630,15 @@ class MainActivity : Activity() {
                 body.addView(spacer(12))
                 body.addView(
                     tv(
-                        "اقبل طلبًا جاهزًا من تبويب الجاهزة، وسيظهر هنا " +
-                            "بمراحله وخريطته وموقعك الحي.",
+                        if (isSchoolSection) {
+                            "اقبل رحلة من «رحلات اليوم» في تبويب الجاهزة، " +
+                                "وستظهر هنا بمراحلها: استلام الطالب بصورة، " +
+                                "ووصوله للمدرسة بصورة، والعودة."
+                        } else {
+                            "اقبل طلب ${selectedSection.label} جاهزًا من " +
+                                "تبويب الجاهزة، وسيظهر هنا بمراحله " +
+                                "وخريطته وموقعك الحي."
+                        },
                         15f, Design.MUTED
                     ).apply { gravity = Gravity.CENTER }
                 )
@@ -2358,7 +2647,7 @@ class MainActivity : Activity() {
                 }
                 body.addView(readyButton, fullWidth(readyButton, topMarginDp = 16))
             } else {
-                active.forEach { order ->
+                sectionActive.forEach { order ->
                     val card = orderCard(order)
                     body.addView(card, fullWidth(card, topMarginDp = 10))
                 }
@@ -2375,17 +2664,29 @@ class MainActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
         val delivered = myDeliveries.filter { CourierLogic.isDelivered(it) }
+        val sectionDelivered = ServiceProtocolLogic.inSection(
+            delivered, selectedSection
+        )
+        val isSchoolSection =
+            selectedSection == CourierServiceSection.SCHOOL_TRANSPORT
         val feesTotal = CourierEarningsLogic.computeNow(
             myDeliveries, settings.uid
         ).totalFees
         page.addView(
             tabHeader(
-                "سجل توصيلاتي",
+                "سجلي — ${selectedSection.label}",
                 when {
                     !settings.isSignedIn -> "سجّل الدخول كمندوب لترى سجل توصيلاتك"
-                    delivered.isEmpty() -> "توصيلاتك المسلمة تظهر هنا"
-                    else -> "سلّمت ${delivered.size} طلبًا برسوم توصيل " +
-                        Pricing.formatSdg(feesTotal)
+                    sectionDelivered.isEmpty() && isSchoolSection ->
+                        "رحلاتك المكتملة تظهر هنا"
+                    sectionDelivered.isEmpty() ->
+                        "توصيلات ${selectedSection.label} المسلمة تظهر هنا"
+                    isSchoolSection ->
+                        "أكملت ${sectionDelivered.size} رحلة مدرسة"
+                    else ->
+                        "سلّمت ${sectionDelivered.size} طلب " +
+                            "${selectedSection.label}، ورصيدك المنجز كله " +
+                            Pricing.formatSdg(feesTotal)
                 }
             )
         )
@@ -2396,7 +2697,10 @@ class MainActivity : Activity() {
         if (!settings.isSignedIn) {
             val prompt = signInPrompt("ادخل بحساب مندوب التوصيل لترى سجل توصيلاتك المسلمة ورسومها.")
             body.addView(prompt, fullWidth(prompt, topMarginDp = 8))
-        } else if (delivered.isEmpty()) {
+        } else {
+            val chips = sectionChips(delivered)
+            body.addView(chips, fullWidth(chips, topMarginDp = 4))
+            if (sectionDelivered.isEmpty()) {
             body.addView(spacer(28))
             body.addView(iconBadge(IconType.RECEIPT, Design.SAND, Design.GOLD_DEEP, 84).apply {
                 layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
@@ -2406,14 +2710,21 @@ class MainActivity : Activity() {
             body.addView(spacer(12))
             body.addView(
                 tv(
-                    "لسه ما سلّمت طلبات. أول توصيل تكمله يظهر هنا بتفاصيله.",
+                    if (isSchoolSection) {
+                        "لسه ما أكملت رحلات مدارس. أول رحلة تكملها " +
+                            "تظهر هنا بتفاصيلها وصور إثباتها."
+                    } else {
+                        "لسه ما سلّمت طلبات ${selectedSection.label}. " +
+                            "أول توصيل تكمله يظهر هنا بتفاصيله."
+                    },
                     15f, Design.MUTED
                 ).apply { gravity = Gravity.CENTER }
             )
-        } else {
-            delivered.forEach { order ->
-                val card = orderCard(order)
-                body.addView(card, fullWidth(card, topMarginDp = 10))
+            } else {
+                sectionDelivered.forEach { order ->
+                    val card = orderCard(order)
+                    body.addView(card, fullWidth(card, topMarginDp = 10))
+                }
             }
         }
         page.addView(scrollPage(body))

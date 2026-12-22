@@ -2,6 +2,7 @@ package com.waqas.sudandelivery.net
 
 import com.waqas.sudandelivery.data.Courier
 import com.waqas.sudandelivery.data.CourierAction
+import com.waqas.sudandelivery.data.CourierLogic
 import com.waqas.sudandelivery.data.GeoPoint
 import com.waqas.sudandelivery.data.Member
 import com.waqas.sudandelivery.data.MemberStatus
@@ -15,6 +16,7 @@ import com.waqas.sudandelivery.data.ProviderProduct
 import com.waqas.sudandelivery.data.ProviderType
 import com.waqas.sudandelivery.data.SchoolBooking
 import com.waqas.sudandelivery.data.SchoolPlan
+import com.waqas.sudandelivery.data.ServiceProtocolLogic
 import com.waqas.sudandelivery.data.ServiceType
 import com.waqas.sudandelivery.data.TripDirection
 import org.json.JSONArray
@@ -161,6 +163,22 @@ object FirestoreJson {
         "pickupPhotoAt" to order.pickupPhotoAt,
         "deliveryPhoto" to order.deliveryPhoto,
         "deliveryPhotoAt" to order.deliveryPhotoAt,
+        // حقول بروتوكول الخدمة الموحدة الاختيارية حرفيًا
+        "serviceType" to order.serviceType,
+        "protocolStage" to order.protocolStage,
+        "agreementType" to order.agreementType,
+        "agreementPrice" to order.agreementPrice,
+        "agreementStart" to order.agreementStart,
+        "agreementEnd" to order.agreementEnd,
+        "pickupTime" to order.pickupTime,
+        "returnTime" to order.returnTime,
+        "studentName" to order.studentName,
+        "schoolName" to order.schoolName,
+        "prescriptionPhoto" to order.prescriptionPhoto,
+        "confirmedPrice" to order.confirmedPrice,
+        "substituteNote" to order.substituteNote,
+        "availabilityNote" to order.availabilityNote,
+        "driverName" to order.driverName,
         // توافق مع طلبات v1.1.0 والتجريبية
         "localId" to order.id,
         "type" to order.type.name,
@@ -246,7 +264,22 @@ object FirestoreJson {
             pickupPhoto = fields.str("pickupPhoto"),
             pickupPhotoAt = fields.long("pickupPhotoAt"),
             deliveryPhoto = fields.str("deliveryPhoto"),
-            deliveryPhotoAt = fields.long("deliveryPhotoAt")
+            deliveryPhotoAt = fields.long("deliveryPhotoAt"),
+            serviceType = fields.str("serviceType"),
+            protocolStage = fields.str("protocolStage"),
+            agreementType = fields.str("agreementType"),
+            agreementPrice = fields.long("agreementPrice"),
+            agreementStart = fields.long("agreementStart"),
+            agreementEnd = fields.long("agreementEnd"),
+            pickupTime = fields.str("pickupTime"),
+            returnTime = fields.str("returnTime"),
+            studentName = fields.str("studentName"),
+            schoolName = fields.str("schoolName"),
+            prescriptionPhoto = fields.str("prescriptionPhoto"),
+            confirmedPrice = fields.long("confirmedPrice"),
+            substituteNote = fields.str("substituteNote"),
+            availabilityNote = fields.str("availabilityNote"),
+            driverName = fields.str("driverName")
         )
     }
 
@@ -329,22 +362,35 @@ object FirestoreJson {
 
     /**
      * الحقول الوحيدة التي يكتبها المندوب عند قبول طلب جاهز غير
-     * مسند: بياناته وموقعه وطابعه، والحالة باقية ready كما
-     * تفرض قواعد الأمان حرفيًا، فلا يقبله مندوبان.
+     * مسند أو رحلة مدرسة trip_ready: بياناته واسمه سائقًا
+     * (driverName) وموقعه وطابعه، والحالة ومرحلة البروتوكول
+     * باقيتان كما هما كما تفرض قواعد الأمان حرفيًا، فلا
+     * يقبله مندوبان. رحلة قديمة جاهزة بلا مرحلة مكتوبة تُثبَّت
+     * مرحلتها trip_ready عند قبولها.
      */
     fun courierAcceptPatch(
         courier: Courier,
         location: GeoPoint?,
-        now: Long
-    ): Map<String, Any?> = linkedMapOf(
-        "courierId" to courier.id,
-        "courierName" to courier.name,
-        "courierPhone" to courier.phone,
-        "courierLat" to (location?.lat ?: courier.lat),
-        "courierLng" to (location?.lng ?: courier.lng),
-        "courierUpdatedAt" to now,
-        "updatedAt" to now
-    )
+        now: Long,
+        order: Order? = null
+    ): Map<String, Any?> {
+        val patch = linkedMapOf<String, Any?>(
+            "courierId" to courier.id,
+            "courierName" to courier.name,
+            "courierPhone" to courier.phone,
+            "driverName" to courier.name,
+            "courierLat" to (location?.lat ?: courier.lat),
+            "courierLng" to (location?.lng ?: courier.lng),
+            "courierUpdatedAt" to now,
+            "updatedAt" to now
+        )
+        if (order != null && ServiceProtocolLogic.isSchool(order) &&
+            order.protocolStage.isBlank()
+        ) {
+            patch["protocolStage"] = "trip_ready"
+        }
+        return patch
+    }
 
     /**
      * الحقول الوحيدة التي يكتبها المندوب المسند إليه عند مرحلة
@@ -361,7 +407,8 @@ object FirestoreJson {
         currentStatus: OrderStatus,
         location: GeoPoint?,
         now: Long,
-        proofPhotoBase64: String? = null
+        proofPhotoBase64: String? = null,
+        order: Order? = null
     ): Map<String, Any?> {
         if (ProofPhotoLogic.requiresProofPhoto(action)) {
             require(!proofPhotoBase64.isNullOrBlank()) {
@@ -371,24 +418,53 @@ object FirestoreJson {
                 "صورة الإثبات أكبر من الحد الآمن لحجم المستند."
             }
         }
+        // وصول الطالب للمدرسة بلا وقت عودة ينهي الرحلة في
+        // الكتابة نفسها: completed وdelivered بصورة الوصول.
+        val tripCompletesAtSchool =
+            action == CourierAction.TRIP_DELIVERED &&
+                order != null && order.returnTime.isBlank()
         val patch = linkedMapOf<String, Any?>(
-            "status" to when (action) {
-                CourierAction.PICKED_UP -> OrderStatus.PICKED_UP.serverValue
-                CourierAction.ON_THE_WAY -> OrderStatus.ON_THE_WAY.serverValue
-                CourierAction.DELIVERED -> OrderStatus.DELIVERED.serverValue
-                CourierAction.ARRIVED, null -> currentStatus.serverValue
+            "status" to when {
+                tripCompletesAtSchool -> OrderStatus.DELIVERED.serverValue
+                action == CourierAction.PICKED_UP ||
+                    action == CourierAction.TRIP_PICKED_UP ->
+                    OrderStatus.PICKED_UP.serverValue
+                action == CourierAction.ON_THE_WAY ||
+                    action == CourierAction.TRIP_DELIVERED ||
+                    action == CourierAction.RETURNING ->
+                    OrderStatus.ON_THE_WAY.serverValue
+                action == CourierAction.DELIVERED ||
+                    action == CourierAction.TRIP_COMPLETED ->
+                    OrderStatus.DELIVERED.serverValue
+                else -> currentStatus.serverValue
             },
             "updatedAt" to now
         )
+        // مرحلة البروتوكول تُكتب مع كل إجراء مرحلة، ولا تُكتب
+        // في تحديث الموقع الحي وحده حتى لا تمس مرحلة كتبها
+        // المقدم أو العميل (بديل/سعر مؤكد) أثناء التوصيل.
+        if (action != null) {
+            patch["protocolStage"] = if (tripCompletesAtSchool) {
+                "completed"
+            } else {
+                CourierLogic.protocolStageFor(action)
+            }
+        }
         when (action) {
             CourierAction.ARRIVED -> patch["courierArrivedAt"] = now
-            CourierAction.PICKED_UP -> {
+            CourierAction.PICKED_UP, CourierAction.TRIP_PICKED_UP -> {
                 patch["pickedUpAt"] = now
                 patch[ProofPhotoLogic.photoField(action)] = proofPhotoBase64
                 patch[ProofPhotoLogic.photoAtField(action)] = now
             }
             CourierAction.ON_THE_WAY -> patch["onTheWayAt"] = now
-            CourierAction.DELIVERED -> {
+            CourierAction.RETURNING -> patch["onTheWayAt"] = now
+            CourierAction.TRIP_DELIVERED -> {
+                patch[ProofPhotoLogic.photoField(action)] = proofPhotoBase64
+                patch[ProofPhotoLogic.photoAtField(action)] = now
+                if (tripCompletesAtSchool) patch["deliveredAt"] = now
+            }
+            CourierAction.DELIVERED, CourierAction.TRIP_COMPLETED -> {
                 patch["deliveredAt"] = now
                 patch[ProofPhotoLogic.photoField(action)] = proofPhotoBase64
                 patch[ProofPhotoLogic.photoAtField(action)] = now
@@ -533,11 +609,12 @@ object FirestoreJson {
     }
 
 
-    /**
-     * استعلام الطلبات الجاهزة غير المسندة: status=ready و
-     * courierId فارغ معًا بشرط مركّب، كما تثبته قواعد الأمان.
-     */
-    fun readyOrdersQueryBody(limit: Int = 100): JSONObject {
+    /** استعلام مساواة مركّب AND على حقول نصية، تثبته قواعد الأمان. */
+    fun compositeEqualityQueryBody(
+        collection: String,
+        filters: List<Pair<String, String>>,
+        limit: Int = 100
+    ): JSONObject {
         fun equal(field: String, value: String): JSONObject = JSONObject().put(
             "fieldFilter",
             JSONObject()
@@ -545,23 +622,49 @@ object FirestoreJson {
                 .put("op", "EQUAL")
                 .put("value", JSONObject().put("stringValue", value))
         )
+        val filtersArray = JSONArray()
+        filters.forEach { (field, value) -> filtersArray.put(equal(field, value)) }
         val where = JSONObject().put(
             "compositeFilter",
-            JSONObject()
-                .put("op", "AND")
-                .put(
-                    "filters",
-                    JSONArray()
-                        .put(equal("status", OrderStatus.READY.serverValue))
-                        .put(equal("courierId", ""))
-                )
+            JSONObject().put("op", "AND").put("filters", filtersArray)
         )
         val structured = JSONObject()
-            .put("from", JSONArray().put(JSONObject().put("collectionId", "orders")))
+            .put("from", JSONArray().put(JSONObject().put("collectionId", collection)))
             .put("where", where)
             .put("limit", limit)
         return JSONObject().put("structuredQuery", structured)
     }
+
+    /**
+     * استعلام الطلبات الجاهزة غير المسندة: status=ready و
+     * courierId فارغ معًا بشرط مركّب، كما تثبته قواعد الأمان.
+     */
+    fun readyOrdersQueryBody(limit: Int = 100): JSONObject =
+        compositeEqualityQueryBody(
+            "orders",
+            listOf(
+                "status" to OrderStatus.READY.serverValue,
+                "courierId" to ""
+            ),
+            limit
+        )
+
+    /**
+     * استعلام «رحلات اليوم» الجاهزة غير المسندة:
+     * serviceType=school_transport وprotocolStage=trip_ready
+     * وcourierId فارغ معًا، كما تثبته قواعد الأمان، ولو لم
+     * تكن status عند الرحلة ready.
+     */
+    fun tripReadyOrdersQueryBody(limit: Int = 100): JSONObject =
+        compositeEqualityQueryBody(
+            "orders",
+            listOf(
+                "serviceType" to "school_transport",
+                "protocolStage" to "trip_ready",
+                "courierId" to ""
+            ),
+            limit
+        )
 
     /**
      * استعلام مجموعة كاملة بلا شرط، للمجموعات التي يقرأها كل

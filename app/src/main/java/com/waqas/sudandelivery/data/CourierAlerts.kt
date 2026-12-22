@@ -115,14 +115,34 @@ data class CourierEvent(
     val status: OrderStatus,
     /** الحالة السابقة؛ null إن أُسند الطلب إليّ للتو. */
     val previousStatus: OrderStatus?,
-    val fingerprint: String
+    val fingerprint: String,
+    /** قسم الخدمة، حتى يفتح التنبيه قسمه وحده. */
+    val section: CourierServiceSection = CourierServiceSection.OTHER,
+    /** مرحلة البروتوكول الحالية والسابقة، لانتقالات لا تغيّر status. */
+    val protocolStage: String = "",
+    val previousProtocolStage: String = "",
+    val studentName: String = "",
+    val schoolName: String = "",
+    val pickupTime: String = ""
 ) {
+    val isSchoolTrip: Boolean
+        get() = section == CourierServiceSection.SCHOOL_TRANSPORT
+
     val title: String
         get() = when {
-            kind == CourierEventKind.NEW_READY -> "طلب جاهز جديد بانتظار مندوب"
+            kind == CourierEventKind.NEW_READY && isSchoolTrip ->
+                "رحلة مدرسة جاهزة اليوم بانتظار سائق"
+            kind == CourierEventKind.NEW_READY ->
+                "طلب ${section.label} جاهز جديد بانتظار مندوب"
+            previousStatus == null && isSchoolTrip ->
+                "أُسندت إليك رحلة مدرسة"
             previousStatus == null -> "أُسند إليك طلب توصيل"
-            status == OrderStatus.CANCELLED -> "أُلغي طلب توصيلك"
-            status == OrderStatus.DELIVERED -> "تم تسليم طلبك"
+            status == OrderStatus.CANCELLED ||
+                protocolStage == "cancelled" -> "أُلغي طلب توصيلك"
+            status == OrderStatus.DELIVERED ||
+                protocolStage == "completed" ->
+                if (isSchoolTrip) "اكتملت رحلتك" else "تم تسليم طلبك"
+            isSchoolTrip -> "تغيرت مرحلة رحلتك"
             else -> "تغيرت حالة توصيلك"
         }
 
@@ -131,16 +151,40 @@ data class CourierEvent(
             val provider = providerName.ifBlank { "مقدم خدمة" }
             val customer = customerName.ifBlank { "العميل" }
             val fee = Pricing.formatSdg(deliveryFee.coerceAtLeast(0L))
+            val student = studentName.ifBlank { customer }
+            val school = schoolName.ifBlank { provider }
+            val stageNow = ServiceProtocolLogic.stageLabel(
+                protocolStage.ifBlank { status.serverValue }
+            )
+            val stageBefore = ServiceProtocolLogic.stageLabel(
+                previousProtocolStage.ifBlank {
+                    previousStatus?.serverValue ?: ""
+                }
+            )
             return when {
+                kind == CourierEventKind.NEW_READY && isSchoolTrip ->
+                    "رحلة الطالب $student إلى $school جاهزة اليوم" +
+                        (if (pickupTime.isNotBlank()) {
+                            "، وقت الذهاب $pickupTime"
+                        } else {
+                            ""
+                        }) +
+                        ". اقبلها قبل أن يسبقك سائق آخر."
                 kind == CourierEventKind.NEW_READY ->
                     "طلب $provider جاهز للاستلام والتوصيل إلى $customer، " +
                         "رسوم التوصيل $fee. اقبله قبل أن يسبقك مندوب آخر."
+                previousStatus == null && isSchoolTrip ->
+                    "رحلة الطالب $student إلى $school مسندة إليك " +
+                        "الآن ($stageNow)."
                 previousStatus == null ->
                     "طلب $provider مسند إليك الآن (${status.label})، " +
                         "التوصيل إلى $customer ورسومه $fee."
+                isSchoolTrip ->
+                    "رحلة الطالب $student إلى $school: " +
+                        "من «$stageBefore» إلى «$stageNow»."
                 else ->
                     "طلب $provider إلى $customer: " +
-                        "من «${previousStatus.label}» إلى «${status.label}»، " +
+                        "من «$stageBefore» إلى «$stageNow»، " +
                         "رسوم التوصيل $fee."
             }
         }
@@ -155,7 +199,13 @@ data class CourierOrderSnapshot(
     val customerName: String,
     val deliveryFee: Long,
     /** طابع بلوغ الحالة الحالية، يدخل بصمة الحدث. */
-    val stageAt: Long
+    val stageAt: Long,
+    val section: CourierServiceSection = CourierServiceSection.OTHER,
+    /** مرحلة البروتوكول الفعلية، انتقالها وحده حدث منبّه. */
+    val protocolStage: String = "",
+    val studentName: String = "",
+    val schoolName: String = "",
+    val pickupTime: String = ""
 )
 
 /** لقطة الجاهزة وتوصيلاتي معًا في لحظة تحميل واحدة. */
@@ -184,7 +234,12 @@ object CourierEventLogic {
         providerName = order.providerName,
         customerName = order.customerName,
         deliveryFee = order.deliveryFee,
-        stageAt = stageTime(order)
+        stageAt = stageTime(order),
+        section = ServiceProtocolLogic.sectionOf(order),
+        protocolStage = ServiceProtocolLogic.effectiveStage(order),
+        studentName = order.studentName,
+        schoolName = order.schoolName,
+        pickupTime = order.pickupTime
     )
 
     fun snapshot(ready: List<Order>, mine: List<Order>): CourierSnapshot =
@@ -224,7 +279,11 @@ object CourierEventLogic {
         val seenReadyKeys = mutableSetOf<String>()
         for (order in current.ready) {
             if (order.key.isBlank() || !seenReadyKeys.add(order.key)) continue
-            if (order.status != OrderStatus.READY) continue
+            // جاهز عادي ready، أو رحلة مدرسة trip_ready ولو
+            // لم تكن status عندها ready.
+            val readyNow = order.status == OrderStatus.READY ||
+                order.protocolStage == "trip_ready"
+            if (!readyNow) continue
             if (order.courierId.isNotBlank()) continue
             if (order.key in previousReadyKeys) continue
             add(
@@ -236,7 +295,12 @@ object CourierEventLogic {
                     deliveryFee = order.deliveryFee,
                     status = order.status,
                     previousStatus = null,
-                    fingerprint = "ready:${order.key}:${order.stageAt}"
+                    fingerprint = "ready:${order.key}:${order.stageAt}",
+                    section = order.section,
+                    protocolStage = order.protocolStage,
+                    studentName = order.studentName,
+                    schoolName = order.schoolName,
+                    pickupTime = order.pickupTime
                 )
             )
         }
@@ -249,7 +313,13 @@ object CourierEventLogic {
             val before = previousMineByKey[order.key]
             when {
                 before != null -> {
-                    if (before.status == order.status) continue
+                    // انتقال مرحلة البروتوكول وحده (كالعودة
+                    // returning) حدث ولو بقيت status كما هي.
+                    if (before.status == order.status &&
+                        before.protocolStage == order.protocolStage
+                    ) {
+                        continue
+                    }
                     add(
                         CourierEvent(
                             kind = CourierEventKind.MY_STATUS_CHANGED,
@@ -261,7 +331,15 @@ object CourierEventLogic {
                             previousStatus = before.status,
                             fingerprint = "mine:${order.key}:" +
                                 "${before.status.serverValue}->" +
-                                "${order.status.serverValue}:${order.stageAt}"
+                                "${order.status.serverValue}:" +
+                                "${before.protocolStage}->" +
+                                "${order.protocolStage}:${order.stageAt}",
+                            section = order.section,
+                            protocolStage = order.protocolStage,
+                            previousProtocolStage = before.protocolStage,
+                            studentName = order.studentName,
+                            schoolName = order.schoolName,
+                            pickupTime = order.pickupTime
                         )
                     )
                 }
@@ -269,7 +347,9 @@ object CourierEventLogic {
                     // كان جاهزًا وصار لي: قبولي أنا، لا تنبيه لنفسي.
                     continue
                 }
-                order.status in CourierLogic.activeStatuses -> {
+                order.status in CourierLogic.activeStatuses ||
+                    order.protocolStage in
+                    ServiceProtocolLogic.activeTripStages -> {
                     add(
                         CourierEvent(
                             kind = CourierEventKind.MY_STATUS_CHANGED,
@@ -280,7 +360,13 @@ object CourierEventLogic {
                             status = order.status,
                             previousStatus = null,
                             fingerprint = "mine:${order.key}:new->" +
-                                "${order.status.serverValue}:${order.stageAt}"
+                                "${order.status.serverValue}:" +
+                                "${order.protocolStage}:${order.stageAt}",
+                            section = order.section,
+                            protocolStage = order.protocolStage,
+                            studentName = order.studentName,
+                            schoolName = order.schoolName,
+                            pickupTime = order.pickupTime
                         )
                     )
                 }
