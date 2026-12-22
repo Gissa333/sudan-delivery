@@ -83,10 +83,24 @@ class MainActivity : Activity() {
     private var readyOrders: MutableList<Order> = mutableListOf()
     private var myDeliveries: MutableList<Order> = mutableListOf()
     private var dataLoadAttempted: Boolean = false
+
+    /** تحميل بيانات واحد جارٍ الآن؛ لا يبدأ تحميل ثانٍ فوقه أبدًا. */
+    private var dataLoadInFlight: Boolean = false
+
+    /** طلب تحميل قسري وصل أثناء تحميل جارٍ؛ يُدمج في تحميل لاحق واحد. */
+    private var pendingDataLoadForce: Boolean = false
+    private val pendingLoadCallbacks = mutableListOf<() -> Unit>()
+
+    /** بصمة آخر بيانات محملة، حتى لا تُعاد رسم الشاشة بلا تغيير فعلي. */
+    private var lastDataFingerprint: String? = null
     private var screenKind: String = "ready"
     private var trackingRunnable: Runnable? = null
+
+    /** نبضة التحديث التلقائي للجاهزة وتوصيلي أثناء ظهور الواجهة. */
+    private var keepAliveRunnable: Runnable? = null
     private var pendingLocationFill: ((GeoPoint?) -> Unit)? = null
     private var oneShotListener: LocationListener? = null
+    private var oneShotTimeoutRunnable: Runnable? = null
 
     /** آخر موقع معروف للجهاز، للمشاركة الحية وحساب المسافات. */
     private var lastKnownPoint: GeoPoint? = null
@@ -141,20 +155,25 @@ class MainActivity : Activity() {
     override fun onResume() {
         super.onResume()
         if (screenKind == "orderDetail") refresh()
+        startKeepAlive()
         startLiveSharingIfNeeded()
     }
 
     override fun onPause() {
         super.onPause()
+        stopKeepAlive()
         stopTrackingAutoRefresh()
         stopOneShotLocation()
         stopLiveSharing()
     }
 
     override fun onDestroy() {
+        stopKeepAlive()
         stopTrackingAutoRefresh()
         stopOneShotLocation()
         stopLiveSharing()
+        // لا يبقى أي callback معلّق على الـHandler يمسك هذه الشاشة بعد موتها.
+        mainHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
         super.onDestroy()
     }
@@ -598,34 +617,175 @@ class MainActivity : Activity() {
 
     // ---------- تحميل بياناتي من الخادم ----------
 
-    /** يقرأ ملفي والطلبات الجاهزة وتوصيلاتي بعد تسجيل الدخول. */
-    private fun loadAll(force: Boolean = false, afterLoad: (() -> Unit)? = null) {
+    /**
+     * يقرأ ملفي والطلبات الجاهزة وتوصيلاتي بعد تسجيل الدخول.
+     *
+     * تحميل واحد فقط في كل مرة: نبضة التحديث التلقائي تُتخطى إن كان
+     * تحميل جارٍ (والنبضة التالية بعد 15 ثانية تعيد المحاولة)، أما
+     * الطلب القسري اليدوي فيُدمج مع غيره في تحميل لاحق واحد بعد
+     * انتهاء الجاري حتى لا يضيع تحديث أو تنقّل بعده. التحديث
+     * التلقائي ([autoRefresh]) لا يعيد رسم الشاشة إلا إذا تغيرت
+     * بصمة البيانات فعليًا، ولا يطلب إذن الموقع من نفسه.
+     */
+    private fun loadAll(
+        force: Boolean = false,
+        autoRefresh: Boolean = false,
+        afterLoad: (() -> Unit)? = null
+    ) {
         if (!settings.isSignedIn) return
+        if (dataLoadInFlight) {
+            if (autoRefresh) return
+            if (force) pendingDataLoadForce = true
+            if (afterLoad != null) pendingLoadCallbacks.add(afterLoad)
+            return
+        }
         if (dataLoadAttempted && !force) {
             afterLoad?.invoke()
             return
         }
         dataLoadAttempted = true
+        dataLoadInFlight = true
+        val loadUid = settings.uid
+        var fetchedFingerprint: String? = null
         runAsync({
             val client = FirebaseClient(settings)
-            myCourier = client.fetchMyCourier()
-            readyOrders = client.fetchReadyOrders().toMutableList()
-            myDeliveries = client.fetchMyDeliveries().toMutableList()
+            val courier = client.fetchMyCourier()
+            val ready = client.fetchReadyOrders()
+            val mine = client.fetchMyDeliveries()
+            fetchedFingerprint = dataFingerprint(courier, ready, mine)
+            // إن سجّل المستخدم خروجه أثناء التحميل لا نعيد بياناته للواجهة.
+            if (settings.uid == loadUid) {
+                myCourier = courier
+                readyOrders = ready.toMutableList()
+                myDeliveries = mine.toMutableList()
+                local.saveOrders(myDeliveries)
+            }
             local.saveSettings(settings)
-            local.saveOrders(myDeliveries)
             null
         }) { error ->
-            if (error == null) {
-                startLiveSharingIfNeeded()
-                if (screenKind in listOf(
+            dataLoadInFlight = false
+            val sameUser = settings.isSignedIn && settings.uid == loadUid
+            if (error == null && sameUser) {
+                val changed = fetchedFingerprint != lastDataFingerprint
+                lastDataFingerprint = fetchedFingerprint
+                // المشاركة الحية مستقلة تمامًا: إن كانت تعمل فبدءها
+                // هنا لا يضاعفها (حارس liveSharing)، وإن انتهى آخر
+                // توصيل نشط توقفت بدل أن تبقى نبضتها تدور بلا عمل.
+                if (activeDeliveries().isEmpty()) {
+                    stopLiveSharing()
+                } else if (!autoRefresh || hasLocationPermission()) {
+                    startLiveSharingIfNeeded()
+                }
+                val shouldRefresh = if (autoRefresh) {
+                    changed && screenKind in listOf("ready", "current")
+                } else {
+                    screenKind in listOf(
                         "ready", "current", "history", "profile", "orderDetail"
                     )
-                ) {
-                    refresh()
+                }
+                if (shouldRefresh) refresh()
+            }
+            if (settings.uid == loadUid) afterLoad?.invoke()
+            val followUp = pendingDataLoadForce
+            val callbacks = pendingLoadCallbacks.toList()
+            pendingDataLoadForce = false
+            pendingLoadCallbacks.clear()
+            if (followUp && settings.isSignedIn) {
+                loadAll(force = true) { callbacks.forEach { it() } }
+            } else {
+                callbacks.forEach { it() }
+            }
+        }
+    }
+
+    /**
+     * بصمة البيانات المعروضة في الجاهزة وتوصيلي وملفي. تُستبعد
+     * حقول الموقع الحي وطوابع تحديثها عمدًا: مشاركة الموقع تكتبها
+     * كل 10 ثوانٍ، ولو دخلت البصمة لأُعيد رسم الشاشة كل 15 ثانية
+     * أثناء كل توصيل نشط دون أي تغيير يهم المندوب.
+     */
+    private fun dataFingerprint(
+        courier: Courier?,
+        ready: List<Order>,
+        mine: List<Order>
+    ): String {
+        val sb = StringBuilder()
+        if (courier == null) {
+            sb.append("no-courier")
+        } else {
+            listOf<Any>(
+                courier.id, courier.ownerId, courier.name, courier.phone,
+                courier.vehicle, courier.available, courier.createdAt
+            ).forEach { sb.append(it).append('\u001F') }
+        }
+        sb.append('\u001E')
+        ready.forEach { appendOrderFingerprint(sb, it) }
+        sb.append('\u001E')
+        mine.forEach { appendOrderFingerprint(sb, it) }
+        return sb.toString()
+    }
+
+    private fun appendOrderFingerprint(sb: StringBuilder, order: Order) {
+        listOf<Any>(
+            order.serverId, order.id, order.type, order.title,
+            order.subtotal, order.deliveryFee, order.total,
+            order.address, order.phone, order.notes, order.createdAt,
+            order.status, order.customerName, order.customerDistrict,
+            order.customerLat, order.customerLng,
+            order.providerId, order.providerName, order.providerType,
+            order.providerDistrict, order.providerAddress,
+            order.providerPhone, order.providerLat, order.providerLng,
+            order.itemsText,
+            order.acceptedAt, order.preparingAt, order.readyAt,
+            order.pickedUpAt, order.onTheWayAt, order.deliveredAt,
+            order.cancelledAt, order.cancelReason,
+            order.courierId, order.courierName, order.courierPhone,
+            order.courierArrivedAt
+        ).forEach { sb.append(it).append('\u001F') }
+        order.lines.forEach { line ->
+            sb.append(line.name).append('\u001F')
+                .append(line.quantity).append('\u001F')
+                .append(line.unitPrice).append('\u001F')
+        }
+        sb.append('\u001E')
+    }
+
+    /**
+     * تحديث تلقائي كل 15 ثانية لشاشتي الجاهزة وتوصيلي ما دامت
+     * الواجهة ظاهرة: يبدأ في onResume ويتوقف في onPause/onDestroy.
+     * نبضة واحدة فقط مهما تكرر onResume، ولا تحميل متزامن مع
+     * تحميل جارٍ، ولا إعادة رسم إلا عند تغير بصمة البيانات.
+     * شاشة تفاصيل الطلب لها تحديثها الخاص ولا تُلمس هنا، وبقية
+     * الشاشات لا تُقاطع (مثلًا أثناء تحرير الملف).
+     */
+    private fun startKeepAlive() {
+        if (keepAliveRunnable != null) return
+        val tick = object : Runnable {
+            override fun run() {
+                if (keepAliveRunnable !== this) return
+                pollReadyAndCurrent()
+                if (keepAliveRunnable === this) {
+                    mainHandler.postDelayed(this, KEEP_ALIVE_INTERVAL_MILLIS)
                 }
             }
-            afterLoad?.invoke()
         }
+        keepAliveRunnable = tick
+        mainHandler.postDelayed(tick, KEEP_ALIVE_INTERVAL_MILLIS)
+    }
+
+    private fun stopKeepAlive() {
+        keepAliveRunnable?.let { mainHandler.removeCallbacks(it) }
+        keepAliveRunnable = null
+    }
+
+    private fun pollReadyAndCurrent() {
+        if (!settings.isSignedIn || memberDeleted ||
+            MemberLogic.isFrozen(memberStatus)
+        ) {
+            return
+        }
+        if (screenKind != "ready" && screenKind != "current") return
+        loadAll(force = true, autoRefresh = true)
     }
 
     /** توصيلاتي النشطة الآن، الأحدث أولًا. */
@@ -756,13 +916,15 @@ class MainActivity : Activity() {
                 fill(best?.let { GeoPoint(it.latitude, it.longitude) })
                 return
             }
-            mainHandler.postDelayed({
+            val timeout = Runnable {
                 if (!answered) {
                     answered = true
                     stopOneShotLocation()
                     fill(best?.let { GeoPoint(it.latitude, it.longitude) })
                 }
-            }, 8_000L)
+            }
+            oneShotTimeoutRunnable = timeout
+            mainHandler.postDelayed(timeout, 8_000L)
         } catch (e: SecurityException) {
             fill(null)
         } catch (e: Exception) {
@@ -771,6 +933,8 @@ class MainActivity : Activity() {
     }
 
     private fun stopOneShotLocation() {
+        oneShotTimeoutRunnable?.let { mainHandler.removeCallbacks(it) }
+        oneShotTimeoutRunnable = null
         val listener = oneShotListener ?: return
         oneShotListener = null
         try {
@@ -930,6 +1094,7 @@ class MainActivity : Activity() {
     private companion object {
         const val LOCATION_REQUEST_CODE = 42
         const val TRACKING_REFRESH_MILLIS = 15_000L
+        const val KEEP_ALIVE_INTERVAL_MILLIS = 15_000L
         const val LIVE_INTERVAL_MILLIS = 10_000L
     }
 
@@ -1355,6 +1520,10 @@ class MainActivity : Activity() {
             null
         }) { error ->
             if (error == null) {
+                // حدّث البصمة حتى لا تعيد نبضة الجاهزة/توصيلي رسم
+                // الشاشة لاحقًا عن تغيير عُرض فعلًا هنا.
+                lastDataFingerprint =
+                    dataFingerprint(myCourier, readyOrders, myDeliveries)
                 if (screenKind == "orderDetail") refresh()
             } else if (screenKind == "orderDetail") {
                 val current = findOrder(serverId)
@@ -1958,7 +2127,7 @@ class MainActivity : Activity() {
         aboutTexts.addView(
             tv("خدماتنا — تطبيق التوصيل", 15f, Design.INK, bold = true)
         )
-        aboutTexts.addView(tv("الإصدار 1.0.0", 12f, Design.MUTED))
+        aboutTexts.addView(tv("الإصدار 1.0.1", 12f, Design.MUTED))
         aboutRow.addView(
             aboutTexts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -2032,6 +2201,9 @@ class MainActivity : Activity() {
         readyOrders = mutableListOf()
         myDeliveries = mutableListOf()
         dataLoadAttempted = false
+        lastDataFingerprint = null
+        pendingDataLoadForce = false
+        pendingLoadCallbacks.clear()
         stopTrackingAutoRefresh()
         toast("تم تسجيل الخروج.")
         replaceRoot(Tab.ACCOUNT) { accountScreen() }
