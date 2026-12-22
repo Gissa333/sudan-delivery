@@ -74,7 +74,12 @@ class ServiceProtocolTest {
         )
         for (section in CourierServiceSection.mainSections) {
             val inSection = ServiceProtocolLogic.inSection(orders, section)
-            assertEquals(1, inSection.size)
+            // الصيدلية فيها طلبها وطلب قديم بلا serviceType قسمه
+            // من providerType، وبقية الأقسام طلب واحد لكل قسم.
+            assertEquals(
+                if (section == CourierServiceSection.PHARMACY) 2 else 1,
+                inSection.size
+            )
             assertEquals(section, ServiceProtocolLogic.sectionOf(inSection[0]))
         }
         // طلب قديم بلا serviceType يقع في قسم providerType.
