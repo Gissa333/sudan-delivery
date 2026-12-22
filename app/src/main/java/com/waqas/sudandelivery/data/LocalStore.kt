@@ -75,6 +75,20 @@ class LocalStore(context: Context) {
         }
     }
 
+    // ---------- إذن الإشعارات ----------
+
+    /**
+     * هل سبق طلب إذن الإشعارات (POST_NOTIFICATIONS) من النظام؟
+     * حوار الشرح الإلزامي يظهر عند أول دخول فقط؛ إن رفض المندوب
+     * بقي التنبيه الثابت في الشاشات بدل تكرار الحوار.
+     */
+    fun wasNotificationPermissionAsked(): Boolean =
+        prefs.getBoolean("notification_permission_asked", false)
+
+    fun markNotificationPermissionAsked() {
+        prefs.edit().putBoolean("notification_permission_asked", true).apply()
+    }
+
     // ---------- الطلبات ----------
 
     fun loadOrders(): MutableList<Order> {

@@ -3,24 +3,35 @@ package com.waqas.sudandelivery
 import android.Manifest
 import android.app.Activity
 import android.app.AlertDialog
+import android.app.Notification
+import android.app.NotificationChannel
+import android.app.NotificationManager
+import android.app.PendingIntent
 import android.content.ActivityNotFoundException
 import android.content.Context
 import android.content.Intent
 import android.content.pm.PackageManager
 import android.graphics.Bitmap
 import android.graphics.BitmapFactory
+import android.graphics.Canvas
 import android.graphics.Color
 import android.graphics.Matrix
 import android.graphics.Typeface
 import android.location.Location
 import android.location.LocationListener
 import android.location.LocationManager
+import android.media.AudioAttributes
 import android.media.ExifInterface
+import android.media.MediaPlayer
 import android.net.Uri
+import android.os.Build
 import android.os.Bundle
 import android.os.Handler
 import android.os.Looper
+import android.os.VibrationEffect
+import android.os.Vibrator
 import android.provider.MediaStore
+import android.provider.Settings
 import android.util.Base64
 import android.text.InputType
 import android.view.Gravity
@@ -39,7 +50,12 @@ import android.widget.Toast
 import com.waqas.sudandelivery.data.Catalog
 import com.waqas.sudandelivery.data.Courier
 import com.waqas.sudandelivery.data.CourierAction
+import com.waqas.sudandelivery.data.CourierEarningsLogic
+import com.waqas.sudandelivery.data.CourierEvent
+import com.waqas.sudandelivery.data.CourierEventKind
+import com.waqas.sudandelivery.data.CourierEventLogic
 import com.waqas.sudandelivery.data.CourierLogic
+import com.waqas.sudandelivery.data.CourierSnapshot
 import com.waqas.sudandelivery.data.GeoMath
 import com.waqas.sudandelivery.data.GeoPoint
 import com.waqas.sudandelivery.data.LocalStore
@@ -79,8 +95,12 @@ import java.util.concurrent.Executors
  * والتسليم، ومرحلتا الاستلام والتسليم لا تتمّان إلا بعد
  * تصوير الطلب بالكاميرا إثباتًا ومعاينة الصورة وتأكيدها،
  * ويشارك موقعه الحي كل 10 ثوانٍ أثناء توصيله النشط
- * فيراه العميل على الخريطة حتى يصل إليه. الخادم خاص ومدمج
- * داخليًا، ولا يظهر ولا يُعدَّل من الواجهة.
+ * فيراه العميل على الخريطة حتى يصل إليه. الجاهزة وتوصيلي
+ * وسجلي تتحدث كل 3 ثوانٍ ما دام التطبيق مفتوحًا، والطلب
+ * الجاهز الجديد وتغير حالة توصيلته ينبّهانه إلزاميًا بصوت
+ * عالٍ داخل التطبيق وعلى ستار الهاتف، ورصيده المنجز من
+ * رسوم توصيلاته المسلمة ظاهر في أعلى حسابه وملفه. الخادم
+ * خاص ومدمج داخليًا، ولا يظهر ولا يُعدَّل من الواجهة.
  */
 class MainActivity : Activity() {
 
@@ -108,8 +128,64 @@ class MainActivity : Activity() {
     private var screenKind: String = "ready"
     private var trackingRunnable: Runnable? = null
 
-    /** نبضة التحديث التلقائي للجاهزة وتوصيلي أثناء ظهور الواجهة. */
+    /** نبضة التحديث التلقائي كل 3 ثوانٍ أثناء ظهور الواجهة. */
     private var keepAliveRunnable: Runnable? = null
+
+    /** الواجهة ظاهرة الآن؛ الحوار المنبثق لا يُعرض إلا وهي ظاهرة. */
+    private var activityResumed: Boolean = false
+
+    /** تحميل طلب واحد (تفاصيله) جارٍ؛ لا يجري مع تحميل القوائم معًا. */
+    private var singleOrderLoadInFlight: Boolean = false
+
+    /**
+     * لقطة آخر تحميل ناجح لكشف الأحداث، ومعرّف صاحبها.
+     * null قبل أول تحميل، فلا تنبيه عند أول تحميل أبدًا.
+     */
+    private var lastCourierSnapshot: CourierSnapshot? = null
+    private var snapshotUid: String = ""
+
+    /** بصمات أحداث نُبّه عنها، حتى لا يتكرر التنبيه نفسه. */
+    private val notifiedEventFingerprints = mutableSetOf<String>()
+
+    /**
+     * طلبات حرّكتها أنا للتو (قبول أو مرحلة) ووقت تحريكها:
+     * إن التقط التحديث الحي تغيرها قبل تحميلي اليدوي فلا
+     * أنبّه نفسي عن فعلي، وبصمة الحدث تُحفظ فلا يتكرر.
+     */
+    private val recentSelfActionAt = mutableMapOf<String, Long>()
+
+    private fun markSelfAction(serverId: String) {
+        if (serverId.isNotBlank()) {
+            recentSelfActionAt[serverId] = System.currentTimeMillis()
+        }
+    }
+
+    private fun isRecentSelfAction(orderKey: String): Boolean {
+        val at = recentSelfActionAt[orderKey] ?: return false
+        return System.currentTimeMillis() - at < 30_000L
+    }
+
+    /** حوار التنبيه المنبثق الحالي ودفعات بانتظار إغلاقه. */
+    private var alertDialog: AlertDialog? = null
+    private val pendingAlertBatches = mutableListOf<List<CourierEvent>>()
+
+    /** مشغّل نغمة التنبيه داخل التطبيق. */
+    private var tonePlayer: MediaPlayer? = null
+
+    /** حوار شرح إذن الإشعارات عند أول دخول، حتى لا يتكرر عرضه. */
+    private var notificationPermissionDialog: AlertDialog? = null
+
+    /**
+     * نصوص بطاقة «رصيدي المنجز» الظاهرة الآن، تُحدَّث في
+     * مكانها مع التحديث الحي دون إعادة رسم شاشة حسابي/ملفي
+     * حتى لا تضيع مدخلات المندوب أثناء تحريرها.
+     */
+    private var balanceTotalText: TextView? = null
+    private var balanceCountText: TextView? = null
+    private var balanceTodayText: TextView? = null
+
+    /** تنبيه رفض إذن الإشعارات الثابت الظاهر الآن، يُخفى عند تفعيله. */
+    private var notificationWarningView: View? = null
     private var pendingLocationFill: ((GeoPoint?) -> Unit)? = null
     private var oneShotListener: LocationListener? = null
     private var oneShotTimeoutRunnable: Runnable? = null
@@ -189,24 +265,42 @@ class MainActivity : Activity() {
         )
         root.addView(bottomNav())
         setContentView(root)
+        ensureNotificationChannel()
         if (settings.isSignedIn) {
             replaceRoot(Tab.READY) { readyScreen() }
             checkMemberStatus()
             loadAll()
+            // إذن الإشعارات لازم لاستقبال الطلبات؛ يُطلب بإلحاح
+            // واضح عند أول دخول بعد أن تستقر الشاشة.
+            mainHandler.post { maybeRequestNotificationPermission() }
         } else {
             replaceRoot(Tab.ACCOUNT) { accountScreen() }
         }
     }
 
+    override fun onNewIntent(intent: Intent?) {
+        super.onNewIntent(intent)
+        setIntent(intent)
+        // الضغط على إشعار ستار الهاتف يفتح التطبيق ويحدّث بياناته.
+        if (settings.isSignedIn) loadAll(force = true)
+    }
+
     override fun onResume() {
         super.onResume()
+        activityResumed = true
+        if (notificationsEnabled()) {
+            notificationWarningView?.visibility = View.GONE
+        }
         if (screenKind == "orderDetail") refresh()
         startKeepAlive()
         startLiveSharingIfNeeded()
+        showPendingAlerts()
+        maybeRequestNotificationPermission()
     }
 
     override fun onPause() {
         super.onPause()
+        activityResumed = false
         stopKeepAlive()
         stopTrackingAutoRefresh()
         stopOneShotLocation()
@@ -218,6 +312,11 @@ class MainActivity : Activity() {
         stopTrackingAutoRefresh()
         stopOneShotLocation()
         stopLiveSharing()
+        alertDialog?.dismiss()
+        alertDialog = null
+        notificationPermissionDialog?.dismiss()
+        notificationPermissionDialog = null
+        stopNotificationTone()
         // لا يبقى أي callback معلّق على الـHandler يمسك هذه الشاشة بعد موتها.
         mainHandler.removeCallbacksAndMessages(null)
         executor.shutdownNow()
@@ -677,11 +776,14 @@ class MainActivity : Activity() {
      * يقرأ ملفي والطلبات الجاهزة وتوصيلاتي بعد تسجيل الدخول.
      *
      * تحميل واحد فقط في كل مرة: نبضة التحديث التلقائي تُتخطى إن كان
-     * تحميل جارٍ (والنبضة التالية بعد 15 ثانية تعيد المحاولة)، أما
+     * تحميل جارٍ (والنبضة التالية بعد 3 ثوانٍ تعيد المحاولة)، أما
      * الطلب القسري اليدوي فيُدمج مع غيره في تحميل لاحق واحد بعد
      * انتهاء الجاري حتى لا يضيع تحديث أو تنقّل بعده. التحديث
      * التلقائي ([autoRefresh]) لا يعيد رسم الشاشة إلا إذا تغيرت
-     * بصمة البيانات فعليًا، ولا يطلب إذن الموقع من نفسه.
+     * بصمة البيانات فعليًا، ولا يطلب إذن الموقع من نفسه، وهو
+     * وحده ما يكشف أحداث التنبيه (طلب جاهز جديد أو تغير حالة
+     * توصيلة) حتى لا ينبّه المندوب عن أفعاله هو؛ أما التحميلات
+     * اليدوية فتحدّث لقطة المقارنة بصمت. أول تحميل لا ينبّه.
      */
     private fun loadAll(
         force: Boolean = false,
@@ -695,6 +797,9 @@ class MainActivity : Activity() {
             if (afterLoad != null) pendingLoadCallbacks.add(afterLoad)
             return
         }
+        // نبضة التحديث الحي لا تزاحم تحميل تفاصيل طلب جارٍ؛
+        // النبضة التالية بعد 3 ثوانٍ تعيد المحاولة.
+        if (autoRefresh && singleOrderLoadInFlight) return
         if (dataLoadAttempted && !force) {
             afterLoad?.invoke()
             return
@@ -702,13 +807,19 @@ class MainActivity : Activity() {
         dataLoadAttempted = true
         dataLoadInFlight = true
         val loadUid = settings.uid
+        // لقطة ما قبل التحميل لكشف الأحداث؛ لقطة مستخدم آخر
+        // أو غيابها يعني أول تحميل، فلا تنبيه.
+        val previousSnapshot =
+            if (snapshotUid == loadUid) lastCourierSnapshot else null
         var fetchedFingerprint: String? = null
+        var fetchedSnapshot: CourierSnapshot? = null
         runAsync({
             val client = FirebaseClient(settings)
             val courier = client.fetchMyCourier()
             val ready = client.fetchReadyOrders()
             val mine = client.fetchMyDeliveries()
             fetchedFingerprint = dataFingerprint(courier, ready, mine)
+            fetchedSnapshot = CourierEventLogic.snapshot(ready, mine)
             // إن سجّل المستخدم خروجه أثناء التحميل لا نعيد بياناته للواجهة.
             if (settings.uid == loadUid) {
                 myCourier = courier
@@ -721,9 +832,30 @@ class MainActivity : Activity() {
         }) { error ->
             dataLoadInFlight = false
             val sameUser = settings.isSignedIn && settings.uid == loadUid
+            var alertEvents: List<CourierEvent> = emptyList()
             if (error == null && sameUser) {
                 val changed = fetchedFingerprint != lastDataFingerprint
                 lastDataFingerprint = fetchedFingerprint
+                // كشف الأحداث من التحديث الحي وحده، وبصماتها
+                // تمنع التكرار؛ اللقطة تتحدث في كل تحميل ناجح.
+                val currentSnapshot = fetchedSnapshot
+                if (currentSnapshot != null) {
+                    if (autoRefresh) {
+                        alertEvents = CourierEventLogic.detect(
+                            previousSnapshot, currentSnapshot, loadUid,
+                            notifiedEventFingerprints
+                        )
+                        notifiedEventFingerprints.addAll(
+                            alertEvents.map { it.fingerprint }
+                        )
+                        alertEvents = alertEvents.filterNot {
+                            isRecentSelfAction(it.orderKey)
+                        }
+                    }
+                    lastCourierSnapshot = currentSnapshot
+                    snapshotUid = loadUid
+                }
+                updateBalanceViews()
                 // المشاركة الحية مستقلة تمامًا: إن كانت تعمل فبدءها
                 // هنا لا يضاعفها (حارس liveSharing)، وإن انتهى آخر
                 // توصيل نشط توقفت بدل أن تبقى نبضتها تدور بلا عمل.
@@ -732,8 +864,14 @@ class MainActivity : Activity() {
                 } else if (!autoRefresh || hasLocationPermission()) {
                     startLiveSharingIfNeeded()
                 }
+                // التحديث الحي يعيد رسم الجاهزة وتوصيلي وسجلي عند
+                // تغير فعلي فقط؛ حسابي وملفي يحدّثان بطاقة الرصيد
+                // في مكانها أعلاه دون مساس بمدخلاتهما، وتفاصيل
+                // الطلب لها تحديثها الخاص كل 3 ثوانٍ.
                 val shouldRefresh = if (autoRefresh) {
-                    changed && screenKind in listOf("ready", "current")
+                    changed && screenKind in listOf(
+                        "ready", "current", "history"
+                    )
                 } else {
                     screenKind in listOf(
                         "ready", "current", "history", "profile", "orderDetail"
@@ -741,6 +879,7 @@ class MainActivity : Activity() {
                 }
                 if (shouldRefresh) refresh()
             }
+            if (alertEvents.isNotEmpty()) showCourierAlerts(alertEvents)
             if (settings.uid == loadUid) afterLoad?.invoke()
             val followUp = pendingDataLoadForce
             val callbacks = pendingLoadCallbacks.toList()
@@ -757,7 +896,7 @@ class MainActivity : Activity() {
     /**
      * بصمة البيانات المعروضة في الجاهزة وتوصيلي وملفي. تُستبعد
      * حقول الموقع الحي وطوابع تحديثها عمدًا: مشاركة الموقع تكتبها
-     * كل 10 ثوانٍ، ولو دخلت البصمة لأُعيد رسم الشاشة كل 15 ثانية
+     * كل 10 ثوانٍ، ولو دخلت البصمة لأُعيد رسم الشاشة كل 3 ثوانٍ
      * أثناء كل توصيل نشط دون أي تغيير يهم المندوب.
      */
     private fun dataFingerprint(
@@ -798,7 +937,7 @@ class MainActivity : Activity() {
             order.courierId, order.courierName, order.courierPhone,
             order.courierArrivedAt,
             // طابعا صورتي الإثبات وطولاهما فقط، دون نص Base64
-            // الكبير نفسه في بصمة تُحسب كل 15 ثانية.
+            // الكبير نفسه في بصمة تُحسب كل 3 ثوانٍ.
             order.pickupPhotoAt, order.pickupPhoto.length,
             order.deliveryPhotoAt, order.deliveryPhoto.length
         ).forEach { sb.append(it).append('\u001F') }
@@ -811,19 +950,23 @@ class MainActivity : Activity() {
     }
 
     /**
-     * تحديث تلقائي كل 15 ثانية لشاشتي الجاهزة وتوصيلي ما دامت
-     * الواجهة ظاهرة: يبدأ في onResume ويتوقف في onPause/onDestroy.
-     * نبضة واحدة فقط مهما تكرر onResume، ولا تحميل متزامن مع
-     * تحميل جارٍ، ولا إعادة رسم إلا عند تغير بصمة البيانات.
-     * شاشة تفاصيل الطلب لها تحديثها الخاص ولا تُلمس هنا، وبقية
-     * الشاشات لا تُقاطع (مثلًا أثناء تحرير الملف).
+     * تحديث تلقائي كل 3 ثوانٍ ما دامت الواجهة ظاهرة: يبدأ في
+     * onResume ويتوقف في onPause/onDestroy. نبضة واحدة فقط مهما
+     * تكرر onResume، وتحميل واحد لكل نبضة لا يتزامن مع تحميل
+     * جارٍ ولا مع تحميل تفاصيل طلب، ولا إعادة رسم إلا عند تغير
+     * بصمة البيانات فعليًا فلا وميض. الجاهزة وتوصيلي وسجلي
+     * تُعاد رسمها عند التغير، وحسابي وملفي يحدّثان بطاقة
+     * الرصيد في مكانها دون مقاطعة تحريرهما، وأحداث التنبيه
+     * تُكشف على أي شاشة. شاشة تفاصيل الطلب لها تحديثها الخاص
+     * كل 3 ثوانٍ فلا تزاحمها النبضة. مشاركة الموقع الحي كل
+     * 10 ثوانٍ مستقلة تمامًا ولا تتضاعف بسبب هذه النبضة.
      */
     private fun startKeepAlive() {
         if (keepAliveRunnable != null) return
         val tick = object : Runnable {
             override fun run() {
                 if (keepAliveRunnable !== this) return
-                pollReadyAndCurrent()
+                pollLiveData()
                 if (keepAliveRunnable === this) {
                     mainHandler.postDelayed(this, KEEP_ALIVE_INTERVAL_MILLIS)
                 }
@@ -838,14 +981,432 @@ class MainActivity : Activity() {
         keepAliveRunnable = null
     }
 
-    private fun pollReadyAndCurrent() {
+    private fun pollLiveData() {
         if (!settings.isSignedIn || memberDeleted ||
             MemberLogic.isFrozen(memberStatus)
         ) {
             return
         }
-        if (screenKind != "ready" && screenKind != "current") return
+        // تفاصيل الطلب تحدّث طلبها وحده كل 3 ثوانٍ؛ نبضة
+        // القوائم تتوقف أثناءها حتى لا يجري تحميلان معًا.
+        if (screenKind == "orderDetail") return
         loadAll(force = true, autoRefresh = true)
+    }
+
+    // ---------- رصيدي المنجز ----------
+
+    /**
+     * بطاقة بارزة في أعلى حسابي وملفي: «رصيدي المنجز» مجموع
+     * رسوم توصيل طلباتي المسلمة وعددها، ورصيد اليوم وعدده.
+     * نصوصها محفوظة لتتحدث في مكانها مع التحديث الحي كل
+     * 3 ثوانٍ دون إعادة رسم الشاشة أو ضياع مدخلاتها.
+     */
+    private fun balanceCard(): View {
+        val earnings = CourierEarningsLogic.computeNow(
+            myDeliveries, settings.uid
+        )
+        val card = cardBox(Design.GREEN_DEEP)
+        card.addView(tv("رصيدي المنجز", 15f, Design.GOLD, bold = true))
+        val total = tv(
+            Pricing.formatSdg(earnings.totalFees), 30f, Color.WHITE,
+            bold = true
+        )
+        balanceTotalText = total
+        card.addView(total)
+        val count = tv(
+            "عدد التوصيلات المنجزة: ${earnings.deliveredCount}",
+            14f, Design.GOLD_SOFT, bold = true
+        )
+        balanceCountText = count
+        card.addView(count)
+        val today = tv(
+            "رصيد اليوم: ${Pricing.formatSdg(earnings.todayFees)}" +
+                " • توصيلات اليوم: ${earnings.todayCount}",
+            14f, Color.WHITE, bold = true
+        )
+        balanceTodayText = today
+        card.addView(today)
+        card.addView(
+            tv(
+                "مجموع رسوم توصيل طلباتك المسلمة، يتحدث تلقائيًا " +
+                    "مع كل تحديث حي.",
+                12f, Design.GOLD_SOFT
+            )
+        )
+        return card
+    }
+
+    /** يحدّث نصوص بطاقة الرصيد الظاهرة في مكانها، بلا وميض. */
+    private fun updateBalanceViews() {
+        if (balanceTotalText == null && balanceCountText == null &&
+            balanceTodayText == null
+        ) {
+            return
+        }
+        val earnings = CourierEarningsLogic.computeNow(
+            myDeliveries, settings.uid
+        )
+        balanceTotalText?.text = Pricing.formatSdg(earnings.totalFees)
+        balanceCountText?.text =
+            "عدد التوصيلات المنجزة: ${earnings.deliveredCount}"
+        balanceTodayText?.text =
+            "رصيد اليوم: ${Pricing.formatSdg(earnings.todayFees)}" +
+                " • توصيلات اليوم: ${earnings.todayCount}"
+    }
+
+    // ---------- إشعارات إلزامية بصوت عالٍ ----------
+
+    /**
+     * قناة إشعارات بأهمية عالية (أندرويد 8+) صوتها نغمة
+     * التطبيق res/raw/notification_tone عبر مجرى المنبه
+     * بأقصى مستوى يسمح به النظام، مع اهتزاز وأضواء. لا
+     * مفتاح إيقاف في التطبيق: التنبيه لازم لاستقبال الطلبات.
+     * إعدادات القناة تثبت عند أول إنشاء، لذا معرّفها مخصص.
+     */
+    private fun ensureNotificationChannel() {
+        if (Build.VERSION.SDK_INT < Build.VERSION_CODES.O) return
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE)
+            as? NotificationManager ?: return
+        if (manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID) != null) {
+            return
+        }
+        val channel = NotificationChannel(
+            NOTIFICATION_CHANNEL_ID,
+            "طلبات التوصيل العاجلة",
+            NotificationManager.IMPORTANCE_HIGH
+        ).apply {
+            description = "طلب جاهز جديد وتغير حالة توصيلتك، بصوت عالٍ"
+            val soundUri = Uri.parse(
+                "android.resource://$packageName/${R.raw.notification_tone}"
+            )
+            setSound(
+                soundUri,
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            enableVibration(true)
+            vibrationPattern = longArrayOf(0L, 400L, 200L, 400L)
+            enableLights(true)
+            lightColor = Design.GOLD
+            lockscreenVisibility = Notification.VISIBILITY_PUBLIC
+        }
+        manager.createNotificationChannel(channel)
+    }
+
+    /** هل إشعارات التطبيق مفعلة فعلًا على هذا الجهاز؟ */
+    private fun notificationsEnabled(): Boolean {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE)
+            as? NotificationManager ?: return false
+        if (!manager.areNotificationsEnabled()) return false
+        if (Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED
+        ) {
+            return false
+        }
+        if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            val channel =
+                manager.getNotificationChannel(NOTIFICATION_CHANNEL_ID)
+            if (channel != null &&
+                channel.importance == NotificationManager.IMPORTANCE_NONE
+            ) {
+                return false
+            }
+        }
+        return true
+    }
+
+    /**
+     * عند أول دخول بحساب مندوب: شرح واضح أن الإشعارات لازمة
+     * لاستقبال الطلبات، ثم طلب إذن POST_NOTIFICATIONS
+     * (أندرويد 13+). لا يتكرر الحوار بعد أول طلب؛ إن رفض
+     * بقي التنبيه الثابت في الشاشات حتى يفعّلها.
+     */
+    private fun maybeRequestNotificationPermission() {
+        if (!activityResumed || !settings.isSignedIn) return
+        if (memberDeleted || MemberLogic.isFrozen(memberStatus)) return
+        if (notificationsEnabled()) return
+        if (Build.VERSION.SDK_INT < 33) return
+        if (local.wasNotificationPermissionAsked()) return
+        if (notificationPermissionDialog?.isShowing == true) return
+        notificationPermissionDialog = AlertDialog.Builder(this)
+            .setTitle("فعّل الإشعارات لاستقبال الطلبات")
+            .setMessage(
+                "إشعارات التطبيق إلزامية للمندوب: بها يصلك تنبيه " +
+                    "بصوت عالٍ فور جهوز طلب جديد أو تغير حالة " +
+                    "توصيلتك، حتى لا يسبقك مندوب آخر إلى الطلب. " +
+                    "بدونها قد تفوتك طلبات ورسوم توصيلها."
+            )
+            .setCancelable(false)
+            .setPositiveButton("تفعيل الإشعارات الآن") { _, _ ->
+                local.markNotificationPermissionAsked()
+                requestPermissions(
+                    arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                    NOTIFICATION_REQUEST_CODE
+                )
+            }
+            .show()
+    }
+
+    /**
+     * تنبيه ثابت أعلى الشاشة إن كانت الإشعارات مرفوضة أو
+     * معطلة، بزر يفعّلها: طلب الإذن إن أمكن، وإلا إعدادات
+     * إشعارات التطبيق في النظام. null إن كانت مفعلة.
+     */
+    private fun notificationWarningBanner(): View? {
+        if (!settings.isSignedIn || notificationsEnabled()) {
+            notificationWarningView = null
+            return null
+        }
+        val banner = cardBox(Design.RED_SOFT)
+        banner.addView(
+            tv(
+                "الإشعارات معطلة! لن يصلك تنبيه بصوت عالٍ عند " +
+                    "جهوز طلب جديد أو تغير حالة توصيلتك، وقد " +
+                    "تفوتك طلبات. فعّلها الآن، فهي لازمة " +
+                    "لاستقبال الطلبات.",
+                14f, Design.RED, bold = true
+            )
+        )
+        val enableButton = btn("تفعيل الإشعارات الآن") {
+            enableNotifications()
+        }
+        banner.addView(enableButton, fullWidth(enableButton, topMarginDp = 10))
+        notificationWarningView = banner
+        return banner
+    }
+
+    /** يطلب إذن الإشعارات إن أمكن، وإلا يفتح إعداداتها في النظام. */
+    private fun enableNotifications() {
+        val canRequest = Build.VERSION.SDK_INT >= 33 &&
+            checkSelfPermission(Manifest.permission.POST_NOTIFICATIONS) !=
+            PackageManager.PERMISSION_GRANTED &&
+            (!local.wasNotificationPermissionAsked() ||
+                shouldShowRequestPermissionRationale(
+                    Manifest.permission.POST_NOTIFICATIONS
+                ))
+        if (canRequest) {
+            local.markNotificationPermissionAsked()
+            requestPermissions(
+                arrayOf(Manifest.permission.POST_NOTIFICATIONS),
+                NOTIFICATION_REQUEST_CODE
+            )
+            return
+        }
+        try {
+            val intent = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                Intent(Settings.ACTION_APP_NOTIFICATION_SETTINGS)
+                    .putExtra(Settings.EXTRA_APP_PACKAGE, packageName)
+            } else {
+                Intent(
+                    Settings.ACTION_APPLICATION_DETAILS_SETTINGS,
+                    Uri.parse("package:$packageName")
+                )
+            }
+            startActivity(intent)
+        } catch (e: Exception) {
+            toast("فعّل إشعارات التطبيق من إعدادات الهاتف، فهي لازمة لاستقبال الطلبات.")
+        }
+    }
+
+    /**
+     * ينبّه عن أحداث التحديث الحي إلزاميًا وبلا مفتاح إيقاف:
+     * إشعار على ستار الهاتف لكل حدث، ونغمة عالية داخل
+     * التطبيق مع اهتزاز، وحوار منبثق داخل التطبيق. إن لم
+     * تكن الواجهة ظاهرة انتظر الحوار عودتها، وبقي إشعار
+     * الستار ونغمته.
+     */
+    private fun showCourierAlerts(events: List<CourierEvent>) {
+        if (events.isEmpty()) return
+        ensureNotificationChannel()
+        events.forEach { postSystemNotification(it) }
+        playNotificationTone()
+        vibrateForAlert()
+        pendingAlertBatches.add(events)
+        showPendingAlerts()
+    }
+
+    /** يعرض دفعات الحوار المنبثق تباعًا ما دامت الواجهة ظاهرة. */
+    private fun showPendingAlerts() {
+        if (!activityResumed || isFinishing) return
+        if (alertDialog?.isShowing == true) return
+        if (pendingAlertBatches.isEmpty()) return
+        val events = pendingAlertBatches.removeAt(0)
+        val first = events.first()
+        val message = events.joinToString("\n\n") { it.body }
+        val targetTab = if (first.kind == CourierEventKind.NEW_READY) {
+            Tab.READY
+        } else {
+            Tab.CURRENT
+        }
+        alertDialog = AlertDialog.Builder(this)
+            .setTitle(
+                if (events.size == 1) first.title
+                else "تنبيهات توصيل جديدة (${events.size})"
+            )
+            .setMessage(message)
+            .setCancelable(false)
+            .setPositiveButton(
+                if (targetTab == Tab.READY) "عرض الطلبات الجاهزة"
+                else "عرض توصيلي"
+            ) { _, _ ->
+                alertDialog = null
+                when (targetTab) {
+                    Tab.READY -> replaceRoot(Tab.READY) { readyScreen() }
+                    else -> replaceRoot(Tab.CURRENT) { currentScreen() }
+                }
+                showPendingAlerts()
+            }
+            .setNegativeButton("حسنًا") { _, _ ->
+                alertDialog = null
+                showPendingAlerts()
+            }
+            .show()
+    }
+
+    /** إشعار ستار الهاتف: أهمية عالية، نغمة التطبيق، أيقونته، والضغط يفتحه. */
+    private fun postSystemNotification(event: CourierEvent) {
+        val manager = getSystemService(Context.NOTIFICATION_SERVICE)
+            as? NotificationManager ?: return
+        val openIntent = Intent(this, MainActivity::class.java).apply {
+            flags = Intent.FLAG_ACTIVITY_NEW_TASK or
+                Intent.FLAG_ACTIVITY_CLEAR_TOP or
+                Intent.FLAG_ACTIVITY_SINGLE_TOP
+        }
+        val pendingIntent = PendingIntent.getActivity(
+            this,
+            event.fingerprint.hashCode(),
+            openIntent,
+            PendingIntent.FLAG_UPDATE_CURRENT or PendingIntent.FLAG_IMMUTABLE
+        )
+        val soundUri = Uri.parse(
+            "android.resource://$packageName/${R.raw.notification_tone}"
+        )
+        val builder = if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+            Notification.Builder(this, NOTIFICATION_CHANNEL_ID)
+        } else {
+            @Suppress("DEPRECATION")
+            Notification.Builder(this)
+                .setPriority(Notification.PRIORITY_HIGH)
+                .setSound(
+                    soundUri,
+                    AudioAttributes.Builder()
+                        .setUsage(AudioAttributes.USAGE_ALARM)
+                        .setContentType(
+                            AudioAttributes.CONTENT_TYPE_SONIFICATION
+                        )
+                        .build()
+                )
+                .setVibrate(longArrayOf(0L, 400L, 200L, 400L))
+                .setLights(Design.GOLD, 500, 500)
+        }
+        val notification = builder
+            .setSmallIcon(R.drawable.ic_launcher)
+            .setLargeIcon(appIconBitmap())
+            .setContentTitle(event.title)
+            .setContentText(event.body)
+            .setStyle(Notification.BigTextStyle().bigText(event.body))
+            .setContentIntent(pendingIntent)
+            .setAutoCancel(true)
+            .setVisibility(Notification.VISIBILITY_PUBLIC)
+            .setCategory(Notification.CATEGORY_ALARM)
+            .build()
+        try {
+            manager.notify(
+                event.fingerprint.hashCode() and 0x7fffffff,
+                notification
+            )
+        } catch (e: Exception) {
+            // بلا إذن إشعارات يبقى الحوار المنبثق والنغمة داخل التطبيق.
+        }
+    }
+
+    /** أيقونة التطبيق مرسومة صورة كبيرة للإشعار. */
+    private fun appIconBitmap(): Bitmap? = try {
+        val drawable = getDrawable(R.drawable.ic_launcher)
+        if (drawable == null) {
+            null
+        } else {
+            val size = dp(72).coerceAtLeast(72)
+            val bitmap = Bitmap.createBitmap(
+                size, size, Bitmap.Config.ARGB_8888
+            )
+            val canvas = Canvas(bitmap)
+            drawable.setBounds(0, 0, size, size)
+            drawable.draw(canvas)
+            bitmap
+        }
+    } catch (e: Exception) {
+        null
+    }
+
+    /** يشغّل نغمة التنبيه داخل التطبيق بأعلى مستوى على مجرى المنبه. */
+    private fun playNotificationTone() {
+        try {
+            stopNotificationTone()
+            val player = MediaPlayer()
+            tonePlayer = player
+            player.setAudioAttributes(
+                AudioAttributes.Builder()
+                    .setUsage(AudioAttributes.USAGE_ALARM)
+                    .setContentType(AudioAttributes.CONTENT_TYPE_SONIFICATION)
+                    .build()
+            )
+            val soundUri = Uri.parse(
+                "android.resource://$packageName/${R.raw.notification_tone}"
+            )
+            player.setDataSource(this, soundUri)
+            player.setVolume(1f, 1f)
+            player.setOnCompletionListener {
+                if (tonePlayer === it) tonePlayer = null
+                it.release()
+            }
+            player.setOnErrorListener { mp, _, _ ->
+                if (tonePlayer === mp) tonePlayer = null
+                mp.release()
+                true
+            }
+            player.prepare()
+            player.start()
+        } catch (e: Exception) {
+            stopNotificationTone()
+        }
+    }
+
+    private fun stopNotificationTone() {
+        val player = tonePlayer ?: return
+        tonePlayer = null
+        try {
+            if (player.isPlaying) player.stop()
+        } catch (e: Exception) {
+            // المشغّل انتهى؛ نحرره فقط.
+        }
+        try {
+            player.release()
+        } catch (e: Exception) {
+            // لا شيء يلزم.
+        }
+    }
+
+    private fun vibrateForAlert() {
+        try {
+            val vibrator = getSystemService(Context.VIBRATOR_SERVICE)
+                as? Vibrator ?: return
+            if (!vibrator.hasVibrator()) return
+            val pattern = longArrayOf(0L, 400L, 200L, 400L)
+            if (Build.VERSION.SDK_INT >= Build.VERSION_CODES.O) {
+                vibrator.vibrate(
+                    VibrationEffect.createWaveform(pattern, -1)
+                )
+            } else {
+                @Suppress("DEPRECATION")
+                vibrator.vibrate(pattern, -1)
+            }
+        } catch (e: Exception) {
+            // الاهتزاز مساعد؛ النغمة والحوار والإشعار قائمة بدونه.
+        }
     }
 
     /** توصيلاتي النشطة الآن، الأحدث أولًا. */
@@ -885,6 +1446,26 @@ class MainActivity : Activity() {
         grantResults: IntArray
     ) {
         super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode == NOTIFICATION_REQUEST_CODE) {
+            val granted = grantResults.any {
+                it == PackageManager.PERMISSION_GRANTED
+            }
+            if (granted) {
+                toast("تم تفعيل الإشعارات، سيصلك تنبيه بصوت عالٍ عند كل طلب جاهز جديد.")
+                notificationWarningView?.visibility = View.GONE
+            } else {
+                toast(
+                    "رفضت الإشعارات! هي لازمة لاستقبال الطلبات، " +
+                        "وسيبقى التنبيه ثابتًا في الشاشات حتى تفعّلها."
+                )
+            }
+            // إعادة رسم الشاشات الخفيفة لتظهر/تختفي لافتة التنبيه؛
+            // حسابي وملفي لا يُعاد رسمهما حتى لا تضيع مدخلاتهما.
+            if (screenKind in listOf("ready", "current", "history")) {
+                refresh()
+            }
+            return
+        }
         if (requestCode != LOCATION_REQUEST_CODE) return
         val fill = pendingLocationFill
         pendingLocationFill = null
@@ -1154,12 +1735,14 @@ class MainActivity : Activity() {
     private companion object {
         const val LOCATION_REQUEST_CODE = 42
         const val PROOF_PHOTO_REQUEST_CODE = 43
+        const val NOTIFICATION_REQUEST_CODE = 44
+        const val NOTIFICATION_CHANNEL_ID = "courier_alerts_v1"
         const val STATE_PROOF_SERVER_ID = "proofServerId"
         const val STATE_PROOF_ACTION = "proofAction"
         const val STATE_PROOF_STATUS = "proofStatus"
         const val STATE_PROOF_FILE = "proofFile"
-        const val TRACKING_REFRESH_MILLIS = 15_000L
-        const val KEEP_ALIVE_INTERVAL_MILLIS = 15_000L
+        const val TRACKING_REFRESH_MILLIS = 3_000L
+        const val KEEP_ALIVE_INTERVAL_MILLIS = 3_000L
         const val LIVE_INTERVAL_MILLIS = 10_000L
     }
 
@@ -1192,6 +1775,9 @@ class MainActivity : Activity() {
             )
             body.addView(prompt, fullWidth(prompt, topMarginDp = 8))
         } else {
+            notificationWarningBanner()?.let { banner ->
+                body.addView(banner, fullWidth(banner, topMarginDp = 4))
+            }
             val refreshButton = btn("تحديث الطلبات الجاهزة", Design.BtnStyle.SOFT) {
                 loadAll(force = true)
                 toast("جارٍ تحديث الطلبات الجاهزة…")
@@ -1376,6 +1962,7 @@ class MainActivity : Activity() {
                 "برسوم توصيل ${Pricing.formatSdg(order.deliveryFee)}. متأكد؟"
         ) {
             toast("جارٍ قبول الطلب…")
+            markSelfAction(order.serverId)
             requestDeviceLocation { point ->
                 runAsync({
                     FirebaseClient(settings).acceptOrder(
@@ -1686,6 +2273,7 @@ class MainActivity : Activity() {
         proofPhotoBase64: String?
     ) {
         toast("جارٍ تحديث مرحلة التوصيل…")
+        markSelfAction(serverId)
         requestDeviceLocation { point ->
             runAsync({
                 FirebaseClient(settings).updateDeliveryStage(
@@ -1742,6 +2330,9 @@ class MainActivity : Activity() {
             val prompt = signInPrompt("ادخل بحساب مندوب التوصيل لترى توصيلك الحالي ومراحله وخريطته.")
             body.addView(prompt, fullWidth(prompt, topMarginDp = 8))
         } else {
+            notificationWarningBanner()?.let { banner ->
+                body.addView(banner, fullWidth(banner, topMarginDp = 4))
+            }
             val refreshButton = btn("تحديث توصيلي", Design.BtnStyle.SOFT) {
                 loadAll(force = true)
                 toast("جارٍ تحديث توصيلك…")
@@ -1784,7 +2375,9 @@ class MainActivity : Activity() {
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
         val delivered = myDeliveries.filter { CourierLogic.isDelivered(it) }
-        val feesTotal = delivered.sumOf { it.deliveryFee }
+        val feesTotal = CourierEarningsLogic.computeNow(
+            myDeliveries, settings.uid
+        ).totalFees
         page.addView(
             tabHeader(
                 "سجل توصيلاتي",
@@ -1797,6 +2390,9 @@ class MainActivity : Activity() {
             )
         )
         val body = pageColumn()
+        notificationWarningBanner()?.let { banner ->
+            body.addView(banner, fullWidth(banner, topMarginDp = 4))
+        }
         if (!settings.isSignedIn) {
             val prompt = signInPrompt("ادخل بحساب مندوب التوصيل لترى سجل توصيلاتك المسلمة ورسومها.")
             body.addView(prompt, fullWidth(prompt, topMarginDp = 8))
@@ -1829,7 +2425,7 @@ class MainActivity : Activity() {
         trackingRunnable = null
     }
 
-    /** تحديث تلقائي أثناء فتح شاشة طلب لم ينتهِ بعد. */
+    /** تحديث تلقائي كل 3 ثوانٍ أثناء فتح شاشة طلب لم ينتهِ بعد. */
     private fun startTrackingAutoRefresh(order: Order) {
         stopTrackingAutoRefresh()
         if (!settings.isSignedIn || order.serverId.isBlank()) return
@@ -1844,27 +2440,82 @@ class MainActivity : Activity() {
         mainHandler.postDelayed(runnable, TRACKING_REFRESH_MILLIS)
     }
 
+    /**
+     * يحدّث طلبًا واحدًا من شاشة تفاصيله كل 3 ثوانٍ أو يدويًا:
+     * تحميل واحد لا يتزامن مع نبضة القوائم، ولا إعادة رسم إلا
+     * عند تغير بصمة البيانات فعليًا فلا وميض، وتغير حالة
+     * توصيلتي المكتشف هنا ينبّه كأي حدث تحديث حي وبالبصمات
+     * نفسها حتى لا يتكرر من النبضة التالية.
+     */
     private fun refreshSingleOrder(serverId: String) {
         if (!settings.isSignedIn || serverId.isBlank()) return
+        if (singleOrderLoadInFlight) return
+        if (dataLoadInFlight) {
+            // تحميل قوائم جارٍ؛ أعد جدولة نبضة التفاصيل بدل مزاحمته.
+            if (screenKind == "orderDetail") {
+                findOrder(serverId)?.let { startTrackingAutoRefresh(it) }
+            }
+            return
+        }
+        singleOrderLoadInFlight = true
+        val loadUid = settings.uid
+        val previousSnapshot =
+            if (snapshotUid == loadUid) lastCourierSnapshot else null
+        val fingerprintBefore =
+            dataFingerprint(myCourier, readyOrders, myDeliveries)
         runAsync({
             val fresh = FirebaseClient(settings).fetchOrder(serverId)
             local.saveSettings(settings)
-            val mineIndex = myDeliveries.indexOfFirst { it.serverId == serverId }
-            if (mineIndex >= 0) {
-                myDeliveries[mineIndex] = fresh
-                local.saveOrders(myDeliveries)
+            if (settings.uid == loadUid) {
+                val mineIndex =
+                    myDeliveries.indexOfFirst { it.serverId == serverId }
+                if (mineIndex >= 0) {
+                    myDeliveries[mineIndex] = fresh
+                    local.saveOrders(myDeliveries)
+                }
+                val readyIndex =
+                    readyOrders.indexOfFirst { it.serverId == serverId }
+                if (readyIndex >= 0) readyOrders[readyIndex] = fresh
             }
-            val readyIndex = readyOrders.indexOfFirst { it.serverId == serverId }
-            if (readyIndex >= 0) readyOrders[readyIndex] = fresh
             null
         }) { error ->
-            if (error == null) {
-                // حدّث البصمة حتى لا تعيد نبضة الجاهزة/توصيلي رسم
-                // الشاشة لاحقًا عن تغيير عُرض فعلًا هنا.
-                lastDataFingerprint =
+            singleOrderLoadInFlight = false
+            val sameUser = settings.isSignedIn && settings.uid == loadUid
+            if (error == null && sameUser) {
+                val fingerprintAfter =
                     dataFingerprint(myCourier, readyOrders, myDeliveries)
-                if (screenKind == "orderDetail") refresh()
-            } else if (screenKind == "orderDetail") {
+                // حدّث البصمة واللقطة حتى لا تعيد نبضة القوائم
+                // رسم الشاشة أو التنبيه عن تغيير عُرض فعلًا هنا.
+                lastDataFingerprint = fingerprintAfter
+                val currentSnapshot =
+                    CourierEventLogic.snapshot(readyOrders, myDeliveries)
+                val alertEvents = CourierEventLogic.detect(
+                    previousSnapshot, currentSnapshot, loadUid,
+                    notifiedEventFingerprints
+                )
+                notifiedEventFingerprints.addAll(
+                    alertEvents.map { it.fingerprint }
+                )
+                val shownEvents = alertEvents.filterNot {
+                    isRecentSelfAction(it.orderKey)
+                }
+                lastCourierSnapshot = currentSnapshot
+                snapshotUid = loadUid
+                updateBalanceViews()
+                if (screenKind == "orderDetail") {
+                    if (fingerprintAfter != fingerprintBefore) {
+                        // إعادة الرسم تجدول النبضة التالية من الشاشة.
+                        refresh()
+                    } else {
+                        findOrder(serverId)?.let {
+                            startTrackingAutoRefresh(it)
+                        }
+                    }
+                }
+                if (shownEvents.isNotEmpty()) {
+                    showCourierAlerts(shownEvents)
+                }
+            } else if (screenKind == "orderDetail" && sameUser) {
                 val current = findOrder(serverId)
                 if (current != null) startTrackingAutoRefresh(current)
             }
@@ -2238,6 +2889,12 @@ class MainActivity : Activity() {
             return page
         }
 
+        val balance = balanceCard()
+        body.addView(balance, fullWidth(balance, topMarginDp = 4))
+        notificationWarningBanner()?.let { banner ->
+            body.addView(banner, fullWidth(banner, topMarginDp = 10))
+        }
+
         val existing = myCourier
         val card = cardBox()
 
@@ -2320,7 +2977,7 @@ class MainActivity : Activity() {
             )
         }
         card.addView(saveButton, fullWidth(saveButton, topMarginDp = 16))
-        body.addView(card, fullWidth(card, topMarginDp = 4))
+        body.addView(card, fullWidth(card, topMarginDp = 12))
 
         if (existing != null) {
             val readyButton = btn("الطلبات الجاهزة للاستلام", Design.BtnStyle.ACCENT) {
@@ -2415,6 +3072,14 @@ class MainActivity : Activity() {
             )
         )
         val body = pageColumn()
+
+        if (settings.isSignedIn) {
+            val balance = balanceCard()
+            body.addView(balance, fullWidth(balance, topMarginDp = 4))
+            notificationWarningBanner()?.let { banner ->
+                body.addView(banner, fullWidth(banner, topMarginDp = 10))
+            }
+        }
 
         body.addView(sectionTitle("حسابك في خدماتنا — التوصيل"))
         val accountCard = cardBox()
@@ -2528,7 +3193,7 @@ class MainActivity : Activity() {
         aboutTexts.addView(
             tv("خدماتنا — تطبيق التوصيل", 15f, Design.INK, bold = true)
         )
-        aboutTexts.addView(tv("الإصدار 1.0.2", 12f, Design.MUTED))
+        aboutTexts.addView(tv("الإصدار 1.0.3", 12f, Design.MUTED))
         aboutRow.addView(
             aboutTexts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
@@ -2603,6 +3268,17 @@ class MainActivity : Activity() {
         myDeliveries = mutableListOf()
         dataLoadAttempted = false
         lastDataFingerprint = null
+        // لقطة الأحداث وبصماتها لمستخدمها وحده؛ الخروج يصفّرها
+        // حتى لا ينبّه دخول لاحق عن بيانات سابقة أو يكتم جديدًا.
+        lastCourierSnapshot = null
+        snapshotUid = ""
+        notifiedEventFingerprints.clear()
+        recentSelfActionAt.clear()
+        pendingAlertBatches.clear()
+        balanceTotalText = null
+        balanceCountText = null
+        balanceTodayText = null
+        notificationWarningView = null
         pendingDataLoadForce = false
         pendingLoadCallbacks.clear()
         stopTrackingAutoRefresh()
@@ -2697,6 +3373,11 @@ class MainActivity : Activity() {
                         if (!memberDeleted && !MemberLogic.isFrozen(memberStatus)) {
                             toast("أهلًا بيك، تم تسجيل الدخول كمندوب توصيل.")
                             dataLoadAttempted = false
+                            lastCourierSnapshot = null
+                            snapshotUid = ""
+                            notifiedEventFingerprints.clear()
+                            // أول دخول: إذن الإشعارات لازم لاستقبال الطلبات.
+                            maybeRequestNotificationPermission()
                             loadAll(force = true) {
                                 if (myCourier == null) {
                                     toast("أكمل ملفك كمندوب حتى تقبل الطلبات الجاهزة.")
