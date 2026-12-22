@@ -365,7 +365,7 @@ object FirestoreJson {
      * مسند أو رحلة مدرسة trip_ready: بياناته واسمه سائقًا
      * (driverName) وموقعه وطابعه، والحالة ومرحلة البروتوكول
      * باقيتان كما هما كما تفرض قواعد الأمان حرفيًا، فلا
-     * يقبله مندوبان. رحلة قديمة جاهزة بلا مرحلة مكتوبة تُثبَّت
+     * يقبله مندوبان. رحلة جاهزة بلا مرحلة مكتوبة أو باتفاق مفعّل تُثبَّت
      * مرحلتها trip_ready عند قبولها.
      */
     fun courierAcceptPatch(
@@ -385,7 +385,7 @@ object FirestoreJson {
             "updatedAt" to now
         )
         if (order != null && ServiceProtocolLogic.isSchool(order) &&
-            order.protocolStage.isBlank()
+            order.protocolStage in listOf("", "agreement_active")
         ) {
             patch["protocolStage"] = "trip_ready"
         }

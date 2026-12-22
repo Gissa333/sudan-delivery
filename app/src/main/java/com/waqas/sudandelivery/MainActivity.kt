@@ -68,7 +68,7 @@ import com.waqas.sudandelivery.data.OrderStatus
 import com.waqas.sudandelivery.data.Pricing
 import com.waqas.sudandelivery.data.Profile
 import com.waqas.sudandelivery.data.ProofPhotoLogic
-import com.waqas.sudandelivery.data.ProviderType
+import com.waqas.sudandelivery.data.TrackingStage
 import com.waqas.sudandelivery.data.ServerSettings
 import com.waqas.sudandelivery.data.ServiceProtocolLogic
 import com.waqas.sudandelivery.net.FirebaseClient
@@ -666,24 +666,6 @@ class MainActivity : Activity() {
 
     private fun formatDate(millis: Long): String =
         SimpleDateFormat("yyyy/MM/dd — HH:mm", Locale.US).format(Date(millis))
-
-    private fun statusChip(status: OrderStatus): TextView {
-        val (bg, fg) = when (status) {
-            OrderStatus.PENDING -> Design.GOLD_SOFT to Design.GOLD_DEEP
-            OrderStatus.ACCEPTED -> Design.SKY_SOFT to Design.SKY
-            OrderStatus.PREPARING -> Design.SKY_SOFT to Design.SKY
-            OrderStatus.READY -> Design.GOLD_SOFT to Design.GOLD_DEEP
-            OrderStatus.PICKED_UP -> Design.VIOLET_SOFT to Design.VIOLET
-            OrderStatus.ON_THE_WAY -> Design.VIOLET_SOFT to Design.VIOLET
-            OrderStatus.DELIVERED -> Design.GREEN_SOFT to Design.GREEN
-            OrderStatus.CANCELLED -> Design.RED_SOFT to Design.RED
-        }
-        return tv(status.label, 12f, fg, bold = true).apply {
-            background = Design.pill(this@MainActivity, bg)
-            setPadding(dp(12), dp(5), dp(12), dp(5))
-            gravity = Gravity.CENTER
-        }
-    }
 
     /** ينفّذ عمل شبكة في خيط خلفي؛ يعيد رسالة خطأ عربية أو null عند النجاح. */
     private fun runAsync(work: () -> String?, done: (String?) -> Unit) {
@@ -2701,25 +2683,30 @@ class MainActivity : Activity() {
             val chips = sectionChips(delivered)
             body.addView(chips, fullWidth(chips, topMarginDp = 4))
             if (sectionDelivered.isEmpty()) {
-            body.addView(spacer(28))
-            body.addView(iconBadge(IconType.RECEIPT, Design.SAND, Design.GOLD_DEEP, 84).apply {
-                layoutParams = LinearLayout.LayoutParams(dp(84), dp(84)).apply {
-                    gravity = Gravity.CENTER_HORIZONTAL
-                }
-            })
-            body.addView(spacer(12))
-            body.addView(
-                tv(
-                    if (isSchoolSection) {
-                        "لسه ما أكملت رحلات مدارس. أول رحلة تكملها " +
-                            "تظهر هنا بتفاصيلها وصور إثباتها."
-                    } else {
-                        "لسه ما سلّمت طلبات ${selectedSection.label}. " +
-                            "أول توصيل تكمله يظهر هنا بتفاصيله."
-                    },
-                    15f, Design.MUTED
-                ).apply { gravity = Gravity.CENTER }
-            )
+                body.addView(spacer(28))
+                body.addView(
+                    iconBadge(
+                        IconType.RECEIPT, Design.SAND, Design.GOLD_DEEP, 84
+                    ).apply {
+                        layoutParams =
+                            LinearLayout.LayoutParams(dp(84), dp(84)).apply {
+                                gravity = Gravity.CENTER_HORIZONTAL
+                            }
+                    }
+                )
+                body.addView(spacer(12))
+                body.addView(
+                    tv(
+                        if (isSchoolSection) {
+                            "لسه ما أكملت رحلات مدارس. أول رحلة تكملها " +
+                                "تظهر هنا بتفاصيلها وصور إثباتها."
+                        } else {
+                            "لسه ما سلّمت طلبات ${selectedSection.label}. " +
+                                "أول توصيل تكمله يظهر هنا بتفاصيله."
+                        },
+                        15f, Design.MUTED
+                    ).apply { gravity = Gravity.CENTER }
+                )
             } else {
                 sectionDelivered.forEach { order ->
                     val card = orderCard(order)
@@ -2740,8 +2727,9 @@ class MainActivity : Activity() {
     private fun startTrackingAutoRefresh(order: Order) {
         stopTrackingAutoRefresh()
         if (!settings.isSignedIn || order.serverId.isBlank()) return
-        if (order.status == OrderStatus.DELIVERED ||
-            order.status == OrderStatus.CANCELLED
+        if (CourierLogic.isDelivered(order) ||
+            order.status == OrderStatus.CANCELLED ||
+            ServiceProtocolLogic.effectiveStage(order) == "cancelled"
         ) {
             return
         }
@@ -2841,7 +2829,21 @@ class MainActivity : Activity() {
             orientation = LinearLayout.VERTICAL
             layoutDirection = View.LAYOUT_DIRECTION_RTL
         }
-        page.addView(backHeader("تفاصيل الطلب", order?.status?.label ?: ""))
+        page.addView(
+            backHeader(
+                if (order != null && ServiceProtocolLogic.isSchool(order)) {
+                    "تفاصيل الرحلة"
+                } else {
+                    "تفاصيل الطلب"
+                },
+                order?.let {
+                    ServiceProtocolLogic.sectionOf(it).label + " — " +
+                        ServiceProtocolLogic.stageLabel(
+                            ServiceProtocolLogic.effectiveStage(it)
+                        )
+                } ?: ""
+            )
+        )
         val body = pageColumn()
         if (order == null) {
             body.addView(spacer(24))
@@ -2855,6 +2857,8 @@ class MainActivity : Activity() {
         startTrackingAutoRefresh(order)
         val mine = CourierLogic.isMine(order, settings.uid)
         val readyUnassigned = CourierLogic.isReadyUnassigned(order)
+        val isSchool = ServiceProtocolLogic.isSchool(order)
+        val section = ServiceProtocolLogic.sectionOf(order)
 
         val providerCard = cardBox()
         val titleRow = LinearLayout(this).apply {
@@ -2863,17 +2867,30 @@ class MainActivity : Activity() {
             gravity = Gravity.CENTER_VERTICAL
         }
         titleRow.addView(
-            tv(order.providerName.ifBlank { "مقدم خدمة" }, 18f, Design.INK, bold = true),
+            tv(
+                if (isSchool) {
+                    "الطالب: ${order.studentName.ifBlank { "طالب" }}"
+                } else {
+                    order.providerName.ifBlank { "مقدم خدمة" }
+                },
+                18f, Design.INK, bold = true
+            ),
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)
         )
-        titleRow.addView(statusChip(order.status))
+        titleRow.addView(protocolStageChip(order))
         providerCard.addView(titleRow)
-        if (order.providerType.isNotBlank()) {
+        providerCard.addView(
+            tv(section.label, 13f, Design.GOLD_DEEP, bold = true)
+        )
+        // بيانات بروتوكول القسم وحده في أعلى التفاصيل.
+        val protocolLines = if (isSchool) {
+            schoolTripLines(order)
+        } else {
+            protocolNoteLines(order)
+        }
+        protocolLines.forEach { line ->
             providerCard.addView(
-                tv(
-                    ProviderType.fromServer(order.providerType).label,
-                    13f, Design.GOLD_DEEP, bold = true
-                )
+                tv(line, 14f, Design.GOLD_DEEP, bold = true)
             )
         }
         val providerAddress = listOf(order.providerDistrict, order.providerAddress)
@@ -2909,7 +2926,11 @@ class MainActivity : Activity() {
         providerCard.addView(tv(formatDate(order.createdAt), 12f, Design.MUTED))
         body.addView(providerCard, fullWidth(providerCard, topMarginDp = 4))
 
-        body.addView(sectionTitle("الأصناف المطلوبة"))
+        body.addView(
+            sectionTitle(
+                if (isSchool) "بيانات الرحلة والاتفاق" else "الأصناف المطلوبة"
+            )
+        )
         val itemsCard = cardBox()
         val lines = order.lines.ifEmpty { OrderLogic.parseItemsText(order.itemsText) }
         if (lines.isEmpty()) {
@@ -3012,9 +3033,15 @@ class MainActivity : Activity() {
         directionsRow.addView(toCustomer, customerParams)
         body.addView(directionsRow, fullWidth(directionsRow, topMarginDp = 12))
 
-        body.addView(sectionTitle("مراحل الطلب"))
+        body.addView(
+            sectionTitle(
+                if (isSchool) "مراحل الرحلة" else "مراحل ${section.label}"
+            )
+        )
         val stagesCard = cardBox()
-        if (order.status == OrderStatus.CANCELLED) {
+        if (order.status == OrderStatus.CANCELLED ||
+            ServiceProtocolLogic.effectiveStage(order) == "cancelled"
+        ) {
             stagesCard.addView(
                 tv(
                     "أُلغي الطلب" +
@@ -3023,7 +3050,40 @@ class MainActivity : Activity() {
                 )
             )
         } else {
-            OrderLogic.trackingStages(order).forEach { stage ->
+            // مراحل بروتوكول هذا القسم فقط بترتيبها، والمرحلة
+            // الحالية وما قبلها مبلّغة.
+            val sectionStages = ServiceProtocolLogic.stagesFor(section)
+                .filter { stageName ->
+                    // العودة تظهر فقط إن كان للرحلة وقت عودة
+                    // أو بلغتها فعلًا.
+                    stageName != "returning" ||
+                        order.returnTime.isNotBlank() ||
+                        ServiceProtocolLogic.effectiveStage(order) ==
+                        "returning"
+                }
+            val currentStageIndex = sectionStages.indexOf(
+                ServiceProtocolLogic.effectiveStage(order)
+            )
+            val displayStages = sectionStages.mapIndexed { index, stageName ->
+                TrackingStage(
+                    status = order.status,
+                    label = ServiceProtocolLogic.stageLabel(stageName),
+                    reached = currentStageIndex >= 0 &&
+                        index <= currentStageIndex,
+                    current = index == currentStageIndex,
+                    atMillis = when (stageName) {
+                        "requested" -> order.createdAt
+                        "preparing" -> order.preparingAt
+                        "ready", "trip_ready" -> order.readyAt
+                        "picked_up", "trip_picked_up" -> order.pickedUpAt
+                        "on_the_way", "returning" -> order.onTheWayAt
+                        "delivered", "completed" -> order.deliveredAt
+                        "trip_delivered" -> order.deliveryPhotoAt
+                        else -> 0L
+                    }
+                )
+            }
+            displayStages.forEach { stage ->
                 val row = LinearLayout(this).apply {
                     orientation = LinearLayout.HORIZONTAL
                     layoutDirection = View.LAYOUT_DIRECTION_RTL
@@ -3055,7 +3115,10 @@ class MainActivity : Activity() {
                 if (stage.atMillis > 0L) {
                     texts.addView(tv(formatDate(stage.atMillis), 12f, Design.MUTED))
                 }
-                if (stage.status == OrderStatus.READY && order.courierArrivedAt > 0L) {
+                if (stage.label ==
+                    ServiceProtocolLogic.stageLabel("ready") &&
+                    order.courierArrivedAt > 0L
+                ) {
                     texts.addView(
                         tv(
                             "وصل المندوب للمقدم: ${formatDate(order.courierArrivedAt)}",
@@ -3072,8 +3135,11 @@ class MainActivity : Activity() {
         }
         body.addView(stagesCard, fullWidth(stagesCard))
 
-        // صورتا إثبات الاستلام والتسليم كما صوّرهما المندوب.
-        if (order.hasPickupPhoto || order.hasDeliveryPhoto) {
+        // صورتا إثبات الاستلام والتسليم كما صوّرهما المندوب،
+        // وصورة وصفة الصيدلية إن أرفقها العميل.
+        if (order.hasPickupPhoto || order.hasDeliveryPhoto ||
+            order.hasPrescriptionPhoto
+        ) {
             body.addView(sectionTitle("صور الإثبات"))
             val photosCard = cardBox()
             fun addProofPhoto(label: String, base64: String, atMillis: Long) {
@@ -3100,15 +3166,28 @@ class MainActivity : Activity() {
                     ).apply { topMargin = dp(8); bottomMargin = dp(12) }
                 )
             }
+            if (order.hasPrescriptionPhoto) {
+                addProofPhoto("صورة الوصفة الطبية", order.prescriptionPhoto, 0L)
+            }
             if (order.hasPickupPhoto) {
                 addProofPhoto(
-                    "إثبات الاستلام من المقدم",
+                    if (isSchool) {
+                        "إثبات استلام الطالب"
+                    } else {
+                        "إثبات الاستلام من المقدم"
+                    },
                     order.pickupPhoto, order.pickupPhotoAt
                 )
             }
             if (order.hasDeliveryPhoto) {
                 addProofPhoto(
-                    "إثبات التسليم عند العميل",
+                    when {
+                        isSchool &&
+                            ServiceProtocolLogic.effectiveStage(order) ==
+                            "completed" -> "إثبات إتمام الرحلة"
+                        isSchool -> "إثبات وصول الطالب للمدرسة"
+                        else -> "إثبات التسليم عند العميل"
+                    },
                     order.deliveryPhoto, order.deliveryPhotoAt
                 )
             }
@@ -3116,7 +3195,9 @@ class MainActivity : Activity() {
         }
 
         if (readyUnassigned) {
-            val acceptButton = btn("قبول هذا الطلب") { acceptOrder(order) }
+            val acceptButton = btn(
+                if (isSchool) "قبول هذه الرحلة" else "قبول هذا الطلب"
+            ) { acceptOrder(order) }
             body.addView(acceptButton, fullWidth(acceptButton, topMarginDp = 16))
         } else if (mine) {
             val next = CourierLogic.nextAction(order, settings.uid)
@@ -3128,12 +3209,22 @@ class MainActivity : Activity() {
                 if (ProofPhotoLogic.requiresProofPhoto(next)) {
                     body.addView(
                         tv(
-                            if (next == CourierAction.PICKED_UP) {
-                                "لن تتم مرحلة الاستلام إلا بعد تصوير الطلب " +
-                                    "عند المقدم وتأكيد الصورة."
-                            } else {
-                                "لن تتم مرحلة التسليم إلا بعد تصوير الطلب " +
-                                    "عند العميل وتأكيد الصورة."
+                            when (next) {
+                                CourierAction.TRIP_PICKED_UP ->
+                                    "لن تتم مرحلة استلام الطالب إلا بعد " +
+                                        "تصوير إثبات الاستلام وتأكيد الصورة."
+                                CourierAction.TRIP_DELIVERED ->
+                                    "لن تتم مرحلة وصول الطالب للمدرسة إلا " +
+                                        "بعد تصوير إثبات الوصول وتأكيد الصورة."
+                                CourierAction.TRIP_COMPLETED ->
+                                    "لن تتم مرحلة إتمام الرحلة إلا بعد " +
+                                        "تصوير إثبات الإتمام وتأكيد الصورة."
+                                CourierAction.PICKED_UP ->
+                                    "لن تتم مرحلة الاستلام إلا بعد تصوير الطلب " +
+                                        "عند المقدم وتأكيد الصورة."
+                                else ->
+                                    "لن تتم مرحلة التسليم إلا بعد تصوير الطلب " +
+                                        "عند العميل وتأكيد الصورة."
                             },
                             13f, Design.MUTED
                         ).apply {
@@ -3142,10 +3233,14 @@ class MainActivity : Activity() {
                         }
                     )
                 }
-            } else if (order.status == OrderStatus.DELIVERED) {
+            } else if (CourierLogic.isDelivered(order)) {
                 body.addView(
                     tv(
-                        "سلّمت هذا الطلب، وهو محفوظ في سجل توصيلاتك.",
+                        if (isSchool) {
+                            "اكتملت هذه الرحلة، وهي محفوظة في سجلك."
+                        } else {
+                            "سلّمت هذا الطلب، وهو محفوظ في سجل توصيلاتك."
+                        },
                         14f, Design.GREEN, bold = true
                     ).apply {
                         gravity = Gravity.CENTER
@@ -3504,7 +3599,7 @@ class MainActivity : Activity() {
         aboutTexts.addView(
             tv("خدماتنا — تطبيق التوصيل", 15f, Design.INK, bold = true)
         )
-        aboutTexts.addView(tv("الإصدار 1.0.3", 12f, Design.MUTED))
+        aboutTexts.addView(tv("الإصدار 1.0.4", 12f, Design.MUTED))
         aboutRow.addView(
             aboutTexts,
             LinearLayout.LayoutParams(0, ViewGroup.LayoutParams.WRAP_CONTENT, 1f)

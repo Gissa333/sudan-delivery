@@ -25,6 +25,26 @@ class ProofPhotoTest {
         assertTrue(ProofPhotoLogic.requiresProofPhoto(CourierAction.DELIVERED))
         assertFalse(ProofPhotoLogic.requiresProofPhoto(CourierAction.ARRIVED))
         assertFalse(ProofPhotoLogic.requiresProofPhoto(CourierAction.ON_THE_WAY))
+        // رحلة المدرسة: استلام الطالب ووصوله وإتمامها بصور،
+        // وبدء العودة وحده بلا صورة.
+        assertTrue(
+            ProofPhotoLogic.requiresProofPhoto(CourierAction.TRIP_PICKED_UP)
+        )
+        assertTrue(
+            ProofPhotoLogic.requiresProofPhoto(CourierAction.TRIP_DELIVERED)
+        )
+        assertTrue(
+            ProofPhotoLogic.requiresProofPhoto(CourierAction.TRIP_COMPLETED)
+        )
+        assertFalse(ProofPhotoLogic.requiresProofPhoto(CourierAction.RETURNING))
+        assertEquals(
+            "pickupPhoto",
+            ProofPhotoLogic.photoField(CourierAction.TRIP_PICKED_UP)
+        )
+        assertEquals(
+            "deliveryPhoto",
+            ProofPhotoLogic.photoField(CourierAction.TRIP_DELIVERED)
+        )
         assertFalse(ProofPhotoLogic.requiresProofPhoto(null))
         assertEquals("pickupPhoto", ProofPhotoLogic.photoField(CourierAction.PICKED_UP))
         assertEquals("pickupPhotoAt", ProofPhotoLogic.photoAtField(CourierAction.PICKED_UP))
@@ -88,7 +108,11 @@ class ProofPhotoTest {
 
     @Test
     fun stagePatchRefusesPickupAndDeliveryWithoutPhoto() {
-        for (action in listOf(CourierAction.PICKED_UP, CourierAction.DELIVERED)) {
+        for (action in listOf(
+            CourierAction.PICKED_UP, CourierAction.DELIVERED,
+            CourierAction.TRIP_PICKED_UP, CourierAction.TRIP_DELIVERED,
+            CourierAction.TRIP_COMPLETED
+        )) {
             for (photo in listOf<String?>(null, "", "   ")) {
                 try {
                     FirestoreJson.courierStagePatch(

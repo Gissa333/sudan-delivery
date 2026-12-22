@@ -77,7 +77,7 @@ class CourierTest {
         )
         assertEquals(
             setOf(
-                "courierId", "courierName", "courierPhone",
+                "courierId", "courierName", "courierPhone", "driverName",
                 "courierLat", "courierLng", "courierUpdatedAt", "updatedAt"
             ),
             patch.keys
@@ -91,7 +91,8 @@ class CourierTest {
     @Test
     fun stagePatchesWriteOnlyStageAndLocationFields() {
         val allowed = setOf(
-            "status", "pickedUpAt", "onTheWayAt", "deliveredAt",
+            "status", "protocolStage", "pickedUpAt", "onTheWayAt",
+            "deliveredAt",
             "courierLat", "courierLng", "courierUpdatedAt",
             "courierArrivedAt", "updatedAt",
             "pickupPhoto", "pickupPhotoAt",
@@ -103,6 +104,7 @@ class CourierTest {
             CourierAction.ARRIVED, OrderStatus.READY, point, 6_000L
         )
         assertEquals("ready", arrived["status"])
+        assertEquals("ready", arrived["protocolStage"])
         assertEquals(6_000L, arrived["courierArrivedAt"])
         assertTrue(allowed.containsAll(arrived.keys))
 
@@ -111,6 +113,7 @@ class CourierTest {
             proofPhotoBase64 = "pickup-base64"
         )
         assertEquals("picked_up", picked["status"])
+        assertEquals("picked_up", picked["protocolStage"])
         assertEquals(7_000L, picked["pickedUpAt"])
         assertEquals("pickup-base64", picked["pickupPhoto"])
         assertEquals(7_000L, picked["pickupPhotoAt"])
@@ -128,6 +131,7 @@ class CourierTest {
             proofPhotoBase64 = "delivery-base64"
         )
         assertEquals("delivered", delivered["status"])
+        assertEquals("delivered", delivered["protocolStage"])
         assertEquals(9_000L, delivered["deliveredAt"])
         assertEquals("delivery-base64", delivered["deliveryPhoto"])
         assertEquals(9_000L, delivered["deliveryPhotoAt"])
@@ -138,6 +142,8 @@ class CourierTest {
             null, OrderStatus.ON_THE_WAY, point, 10_000L
         )
         assertEquals("on_the_way", locationOnly["status"])
+        // تحديث الموقع وحده لا يكتب مرحلة بروتوكول.
+        assertFalse(locationOnly.containsKey("protocolStage"))
         assertEquals(15.51, locationOnly["courierLat"] as Double, 0.0001)
         assertTrue(allowed.containsAll(locationOnly.keys))
     }
